@@ -1,0 +1,19 @@
+# 大件 / 运行时（不进 Git）
+ComfyUI/
+waifu2x/
+出图/
+待上传/
+.chrome_icloud/
+__pycache__/
+*.exe
+*.lnk
+*.7z
+*.zip
+
+# 用户隐私 / 本地状态（不进 Git）
+配置.json
+配置.json.bak*
+批量进度.json
+生图统计.json
+batch_gen.py
+batch_gen.py.bak*

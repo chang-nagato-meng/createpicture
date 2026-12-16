@@ -1,0 +1,185 @@
+【另见】项目文档.md —— 人类 + Agent 交接版：功能总览、目录地图、配置结构、代码索引、排障与清理待办。
+============================================================
+createpicture —— 本地 AI 画画工具箱
+====================================
+位置：C:\Users\17797\Desktop\createpicture
+包含：ComfyUI（生成）+ waifu2x（超分）
+总占用：约 10.8 GB
+
+一、目录结构
+------------
+createpicture\
+├─ ComfyUI\            生成软件（ComfyUI v0.48.0 便携版）
+│   ├─ run_nvidia_gpu.bat   启动脚本
+│   ├─ ComfyUI\             程序本体
+│   │   ├─ models\checkpoints\   模型放这（已有 Animagine XL 4.0）
+│   │   ├─ models\loras\         LoRA 放这
+│   │   └─ output\               出图在这
+│   └─ python_embeded\      自带的 Python + PyTorch，别动
+├─ waifu2x\            超分软件（waifu2x-ncnn-vulkan）
+│   ├─ 一键超分-2倍放大.bat
+│   ├─ 一键超分-生成3440x1440壁纸.bat
+│   └─ output\           超分结果在这
+└─ 使用说明.txt         本文件
+
+二、启动 ComfyUI
+----------------
+双击 ComfyUI\run_nvidia_gpu.bat（或本文件夹里的「启动ComfyUI」快捷方式）
+黑窗口出现  To see the GUI go to: http://127.0.0.1:8188  就说明好了
+浏览器自动打开；没开就手动访问 http://127.0.0.1:8188
+关掉黑窗口 = 关闭 ComfyUI
+
+三、第一次出图
+--------------
+1. Checkpoint 选 animagine-xl-4.0.safetensors
+2. 正向提示词（Danbooru 标签，逗号分隔）：
+   1girl, solo, long hair, school uniform, classroom, looking at viewer,
+   masterpiece, best quality, very aesthetic, absurdres
+3. 负向提示词：
+   lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit,
+   fewer digits, cropped, worst quality, low quality, normal quality,
+   jpeg artifacts, signature, watermark, username, blurry
+4. 1024x1024（竖图 832x1216），步数 28，CFG 6，sampler euler_ancestral，点 Queue
+
+四、出 2K 图（三步法，已实测）
+------------------------------
+别直接把尺寸设成 2048，SDXL 原生 2048 会崩。
+
+1) 底图 1024x1024 生成，多抽几张挑一张
+2) KSampler 后面接「Upscale Latent By」：nearest-exact，scale_by=2.0
+   再串第二个 KSampler：steps 20，denoise 0.5
+3) 解码用「VAE Decode (Tiled)」：tile_size 512，overlap 64（不做这步 2K 必爆显存）
+4) SaveImage 接在 Tiled 解码后面
+
+实测（RTX 4060 Laptop 8G）：
+  1024x1024 / 28 步      ≈ 26 秒
+  1024 → 2048 两段式     ≈ 96 秒，出 2048x2048
+显存不够：run_nvidia_gpu.bat 里 --windows-standalone-build 后加 --lowvram
+
+五、超分（waifu2x）
+-------------------
+把图片或文件夹拖到：
+  「一键超分-2倍放大.bat」           → 2 倍 PNG 到 waifu2x\output
+  「一键超分-生成3440x1440壁纸.bat」 → 直接出 21:9 壁纸
+命令行：
+  cd C:\Users\17797\Desktop\createpicture\waifu2x
+  .\waifu2x-ncnn-vulkan.exe -i 输入.jpg -o 输出.png -n 2 -s 2 -m models-cunet -g 0
+    -n 0~3 降噪（糊图 2，噪点多 3） -s 2 放大两倍 -g 0 用 4060 -t 512 分块
+
+六、常见问题
+------------
+Q 模型列表没有 animagine？
+A 确认在 ComfyUI\ComfyUI\models\checkpoints\ 下，刷新网页 F5
+
+Q 启动报 CUDA out of memory？
+A 启动脚本加 --lowvram；关浏览器硬件加速；别同时开游戏
+
+Q 想换模型？
+A 去 civitai.com / huggingface.co 下 SDXL 架构 .safetensors，
+  放进 models\checkpoints 刷新即可
+
+Q 整个文件夹能搬走吗？
+A 能。ComfyUI 和 waifu2x 都是绿色版，整个 createpicture 挪到别的盘也能直接用
+
+
+八、现成工作流（省得自己连线）
+--------------------------------
+位置：createpicture\工作流\
+  01-文生图.json          最常用，输提示词直接出图
+  02-图生图-参考图.json   给一张参考图，按提示词改画
+  03-2K放大.json          1024 底图 → 2048 成品（已含分块解码）
+
+怎么用：启动 ComfyUI 后，把 json 文件直接拖进浏览器窗口；
+或者点左上角「工作流」→「打开」→ 选中 json。
+检查点节点里应已选好 animagine-xl-4.0.safetensors，没有就手动选一下。
+
+02 的用法：把参考图拖到「加载图像」节点上，denoise 0.55~0.7
+  （数值越大改动越大，0.55 接近原图，0.7 只保留构图）
+
+提示词语言：Animagine 只认英文 Danbooru 标签，写中文基本出乱图。
+  想要中文提示词，得换 Z-Image / Qwen-Image 这类模型（需另外下载）。
+
+
+九、批量抽卡（多组提示词自动跑）
+--------------------------------
+文件：createpicture\双击-批量抽卡.bat  +  batch_gen.py
+前提：ComfyUI 已经启动（黑窗口开着）
+
+用法：
+  1. 双击「双击-批量抽卡.bat」
+  2. 它会按 CONFIG 里的顺序，一组生完再生下一组
+  3. 每组图片前缀不同（默认 b1 / b2 / b3），都在 output 里
+
+改提示词：用记事本打开 batch_gen.py，改最上面 CONFIG 里的 batches：
+  name   显示名（随便写）
+  prefix 文件名前缀
+  count  这组出几张
+  prompt 提示词
+同时可以改 width / height / steps / cfg。
+
+默认是 3 组 x 12 张 = 36 张，按 1568x672 算约 17 分钟。
+中途想停：直接关掉那个命令行窗口。已经保存的图都在，正在跑的那张会丢。
+
+
+十、批量生图 + 自动上传 iCloud（网页版）
+------------------------------------------
+文件：createpicture\双击-批量生图.bat  +  auto_gen.py + 配置.json
+前提：ComfyUI 已启动
+
+用法：
+  1. 用记事本打开 配置.json
+  2. 在 characters 里增删人物，每个人物下 prompts 是若干条提示词，
+     每条提示词用 count 控制出几张，negative 可单独覆盖通用负向
+  3. 双击「双击-批量生图.bat」
+
+结构示例（JSON 改的时候注意逗号，别删括号）：
+  "characters": [
+    {"name": "人物名", "negative": "",
+     "prompts": [
+       {"prompt": "负面代码写这", "count": 4},
+       {"prompt": "另一条提示词", "count": 4}
+     ]}
+  ]
+
+出图名：人物名_01_00001_.png（01 是第几条提示词）
+进度：createpicture\批量进度.json，断了重跑会自动跳过已经完成的；删掉它 = 全部重来
+
+自动上传：
+  全部生成完以后，会自动开一个 Chrome 窗口进 iCloud 网页版「照片」，
+  第一次需要你在那个窗口里登录 iCloud（含两步验证），登录状态会被记住；
+  （用的是独立的 Chrome 配置，不会碰你平时那个 Chrome 的个人资料）
+  之后每次直接上传本次新生成的图。
+  如果自动找不着上传按钮，图片会复制到 createpicture\待上传\ 让你手动拖。
+  账号在 icloud.com.cn 的话，把配置里的 photos_url 改成 https://www.icloud.com.cn/photos/
+
+开关：命令行加 --test 快速自测；加 --no-upload 只生成不上传；
+      配置里 "upload": {"enabled": false} 也能关掉上传。
+
+
+十一、图形界面「批量生图.exe」
+--------------------------------
+位置：createpicture\批量生图.exe（双击打开，无黑窗口）
+
+界面：
+  顶部：人物下拉 + ＋人物 / －人物；宽、高、步数、CFG；
+        勾选项「完成后自动上传到 iCloud」「断点续跑」
+  中间：每个人物的提示词卡片
+        提示词1   数目：[ 4 ]        删除
+        正  [ 多行输入框 ]
+        负  [ 多行输入框 ]
+        （＋ 添加提示词）
+  底部：开始生成 / 停止 / 进度条 / 日志
+
+用法：
+  1. 选人物（或新建人物，名字会作为图片文件名）
+  2. 在「正」「负」里填提示词，在「数目」里填这张提示词出几张
+  3. 要加一条就点「＋ 添加提示词」，不要就点该条的「删除」
+  4. 点「开始生成」，日志区实时显示进度；可随时点「停止」
+  5. 全部完成后自动用 Chrome 上传到 iCloud 网页版照片
+     （首次需要在弹出的 Chrome 窗口登录一次 iCloud，之后记住）
+     上传失败时会提示并把图放进 createpicture\待上传\
+
+说明：
+  - 配置会自动保存到 createpicture\配置.json，下次打开还在
+  - 提示词里「负」留空 = 用配置里的通用负向
+  - 中断后重开，勾着「断点续跑」会跳过已完成的图

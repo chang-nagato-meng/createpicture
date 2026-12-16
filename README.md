@@ -1,0 +1,61 @@
+# createpicture
+
+一套本地的 **ComfyUI 二次元出图工具链**（Windows / NVIDIA，8G 显存可跑）。  
+在 ComfyUI 便携版外面封了一层 PySide6 图形界面，把「项目 → 人物」批量抽卡、断点续跑、模型环境切换、自定义出图目录、统计计数器都做成了点几下就能用的东西；另外附带 21:9 / 2K / 图生图工作流、waifu2x 超分和 DWPose 人体姿态初筛。
+
+> 个人自用/折腾向项目，不是商业产品。**仓库里不含模型、图片、ComfyUI 本体，也不含任何人的私有提示词。**
+
+## 特性
+
+- **GUI 批量抽卡**：项目 → 人物卡片（每条含 正/负提示词、数目），支持添加/删除/一键清空
+- **断点续跑**：每完成一张记录进度，重开自动跳过已完成
+- **环境切换**：一个下拉切两套 ComfyUI / checkpoint（示例里的 Animagine XL 4.0 与 WAI-illustrious v17）
+- **自动启动 ComfyUI**：点开始时连不上会自动拉起对应端的启动脚本并等待就绪
+- **自定义出图目录**：新图从 ComfyUI 输出目录移动到你选的目录，上传成功后还可移动「已同步」
+- **统计计数器**：累计张数 / 今日张数 / 约多少张每小时（按实际生成耗时）
+- **21:9 预设**：1568×672；`03-2K放大.json` 一次出 2K（实测约 96 秒）
+- **waifu2x 批量超分**：拖放即可
+- **DWPose 人体初筛**：133 关键点自动筛疑似多手多脚/缺肢/多人/重叠的图，输出 CSV + 疑似文件夹
+
+## 目录
+
+```
+createpicture\
+├─ gui.py                 PySide6 图形界面（需打包或直接 python 运行）
+├─ auto_gen.py            配置 / ComfyUI HTTP API / 断点状态
+├─ upload_icloud.py       iCloud 网页上传（Playwright，默认停用）
+├─ 配置.example.json       配置模板（复制为 配置.json 后改）
+├─ 项目文档.md             完整项目文档（人 + Agent 交接版）
+├─ 使用说明.txt
+├─ 工作流\                 01-文生图 / 02-图生图 / 03-2K放大
+├─ 人体初筛\               pose_screen.py + 说明 + bat
+├─ 双击-批量生图.bat / 双击-批量抽卡.bat
+└─ .gitignore
+```
+
+运行时会生成（**未入库**）：`ComfyUI\`（便携版+模型）、`waifu2x\`、`出图\`、`待上传\`、`配置.json`、`批量进度.json`、`生图统计.json`、`.chrome_icloud\`、`*.exe`。
+
+## 快速开始
+
+1. 下载 [ComfyUI Windows 便携版](https://github.com/comfyanonymous/ComfyUI/releases)（NVIDIA 版），解压到本目录的 `ComfyUI\`；
+2. 把模型放到 `ComfyUI\ComfyUI\models\checkpoints\`（示例用 Animagine XL 4.0 或 WAI-illustrious v17，SDXL 架构均可）；
+3. `复制 配置.example.json 配置.json`，按自己的路径改 `profiles` 里的 `comfy_output` / `start_bat`；
+4. 装 GUI 依赖到便携版 Python：`pip install PySide6`（初筛另需 `rtmlib onnxruntime opencv-python-headless`；上传另需 `playwright`）；
+5. 运行 `python gui.py`（或按 `项目文档.md` §7 用 PyInstaller 打包成单文件 exe）。
+
+## 模型与许可
+
+- [ComfyUI](https://github.com/comfyanonymous/ComfyUI)（GPL-3.0）
+- [Animagine XL 4.0](https://huggingface.co/cagliostrolab/animagine-xl-4.0)
+- [WAI-illustrious v17](https://huggingface.co/LyliaEngine/waiIllustriousSDXL_v170)
+- [waifu2x-ncnn-vulkan](https://github.com/nihui/waifu2x-ncnn-vulkan)
+- [rtmlib](https://github.com/Tau-J/rtmlib) / DWPose / RTMW（人体初筛）
+- [PySide6](https://www.qt.io/qt-for-python)
+
+各模型与组件许可以各自仓库为准；本项目代码未附带 LICENSE 声明。
+
+## 免责声明
+
+- 生成图像的内容合规性、版权与使用后果由使用者自行负责。
+- 请在自己的网络环境/local 法律允许范围内使用；生成的内容仅限个人本地使用，不要公开传播。
+- 本项目与 ComfyUI、各模型作者无隶属关系。

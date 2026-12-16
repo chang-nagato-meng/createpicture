@@ -1,0 +1,56 @@
+{
+  "server": "http://127.0.0.1:8188",
+  "checkpoint": "animagine-xl-4.0.safetensors",
+  "width": 1568,
+  "height": 672,
+  "steps": 28,
+  "cfg": 6.0,
+  "sampler_name": "euler_ancestral",
+  "scheduler": "normal",
+  "negative": "lowres, bad anatomy, bad hands, text, error, worst quality, low quality, jpeg artifacts, signature, watermark, blurry",
+  "resume": true,
+  "profiles": [
+    {
+      "name": "Animagine XL 4.0（C盘 · 8188）",
+      "server": "http://127.0.0.1:8188",
+      "checkpoint": "animagine-xl-4.0.safetensors",
+      "comfy_output": "ComfyUI/ComfyUI/output",
+      "output_dir": "",
+      "synced_dir": "",
+      "start_bat": "ComfyUI/run_nvidia_gpu.bat"
+    },
+    {
+      "name": "WAI-illustrious v17（E盘 · 8189）",
+      "server": "http://127.0.0.1:8189",
+      "checkpoint": "waiIllustriousSDXL_v170.safetensors",
+      "comfy_output": "E:/createpicture/出图/未同步",
+      "output_dir": "E:/createpicture/出图/未同步",
+      "synced_dir": "E:/createpicture/出图/已同步",
+      "start_bat": "E:/createpicture/ComfyUI/run_nvidia_gpu.bat"
+    }
+  ],
+  "profile": 0,
+  "custom_output_dir": "",
+  "upload": {
+    "enabled": false,
+    "browser": "chrome",
+    "photos_url": "https://www.icloud.com/photos/",
+    "profile_dir": ".chrome_icloud",
+    "fallback_dir": "待上传",
+    "wait_seconds": 0
+  },
+  "project": 0,
+  "projects": [
+    {
+      "name": "示例项目",
+      "characters": [
+        {
+          "name": "人物1",
+          "prompt": "1girl, solo, long hair, school uniform, classroom, looking at viewer, masterpiece, best quality, very aesthetic, absurdres",
+          "negative": "",
+          "count": 1
+        }
+      ]
+    }
+  ]
+}

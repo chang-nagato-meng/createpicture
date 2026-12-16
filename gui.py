@@ -1,0 +1,1023 @@
+# -*- coding: utf-8 -*-
+"""
+批量生图 图形界面（PySide6）
+- 人物分组，每个人物下多条提示词（提示词1/2/3...）
+- 每条提示词可填：数目（出几张）、正、负
+- 支持添加/删除提示词、添加/删除人物
+- 一键开始，生成完后自动通过 Chrome 上传到 iCloud 照片
+"""
+
+import copy
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+from PySide6.QtCore import Qt, QThread, Signal, QTimer
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout,
+    QFileDialog, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox,
+    QVBoxLayout, QWidget,
+)
+
+if getattr(sys, "frozen", False):
+    APP_DIR = os.path.dirname(sys.executable)
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+if APP_DIR not in sys.path:
+    sys.path.insert(0, APP_DIR)
+
+import auto_gen
+
+auto_gen.BASE = APP_DIR
+auto_gen.CONFIG_PATH = os.path.join(APP_DIR, "配置.json")
+auto_gen.STATE_PATH = os.path.join(APP_DIR, "批量进度.json")
+auto_gen.OUTPUT_DIR = os.path.join(APP_DIR, "ComfyUI", "ComfyUI", "output")
+
+CONFIG_PATH = auto_gen.CONFIG_PATH
+
+
+def default_chars():
+    return [{
+        "name": "人物1", "negative": "",
+        "prompts": [{"prompt": "", "negative": "", "count": 4}],
+    }]
+
+
+def default_profiles():
+    return [
+        {
+            "name": "Animagine XL 4.0（C盘 · 8188）",
+            "server": "http://127.0.0.1:8188",
+            "checkpoint": "animagine-xl-4.0.safetensors",
+            "comfy_output": r"C:\Users\17797\Desktop\createpicture\ComfyUI\ComfyUI\output",
+            "output_dir": "",
+            "synced_dir": "",
+            "start_bat": r"C:\Users\17797\Desktop\createpicture\ComfyUI\run_nvidia_gpu.bat",
+        },
+        {
+            "name": "WAI-illustrious v17（E盘 · 8189）",
+            "server": "http://127.0.0.1:8189",
+            "checkpoint": "waiIllustriousSDXL_v170.safetensors",
+            "comfy_output": r"E:\createpicture\出图\未同步",
+            "output_dir": r"E:\createpicture\出图\未同步",
+            "synced_dir": r"E:\createpicture\出图\已同步",
+            "start_bat": r"E:\createpicture\ComfyUI\run_nvidia_gpu.bat",
+        },
+    ]
+
+
+def default_start_bat(prof):
+    server = str(prof.get("server", ""))
+    if ":8189" in server:
+        return r"E:\createpicture\ComfyUI\run_nvidia_gpu.bat"
+    if ":8188" in server:
+        return r"C:\Users\17797\Desktop\createpicture\ComfyUI\run_nvidia_gpu.bat"
+    return ""
+
+
+def resolve_path(p):
+    if not p:
+        return ""
+    if os.path.isabs(p):
+        return os.path.normpath(p)
+    return os.path.normpath(os.path.join(APP_DIR, p))
+
+
+def pick_profile(cfg):
+    profs = cfg.get("profiles") or default_profiles()
+    idx = int(cfg.get("profile") or 0)
+    idx = max(0, min(idx, len(profs) - 1))
+    return profs[idx]
+
+
+def effective_paths(cfg):
+    """返回 (ComfyUI 实际输出目录, 最终目标目录(未同步), 已同步目录)。"""
+    prof = pick_profile(cfg)
+    comfy_out = resolve_path(prof.get("comfy_output") or "ComfyUI/ComfyUI/output")
+    custom = (cfg.get("custom_output_dir") or "").strip()
+    if custom:
+        target = resolve_path(custom)
+        synced = os.path.join(target, "已同步")
+    else:
+        target = resolve_path(prof.get("output_dir") or prof.get("comfy_output") or "ComfyUI/ComfyUI/output")
+        synced = resolve_path(prof.get("synced_dir") or "")
+    return comfy_out, target, synced
+
+
+# ---------------- 出图计数（累计 / 今日 / 效率） ----------------
+SHARED_ROOT = r"C:\Users\17797\Desktop\createpicture"
+STATS_PATH = os.path.join(SHARED_ROOT if os.path.isdir(SHARED_ROOT) else APP_DIR, "生图统计.json")
+BASELINE = {
+    "total_base": 835,
+    "today_base_date": "2026-12-16",
+    "today_base_count": 80,
+    "today_base_seconds": 2008.0,   # 80 张 × 约 25.1 秒（按上一轮进度估算）
+}
+
+
+def save_stats(st):
+    tmp = STATS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATS_PATH)
+
+
+def load_stats():
+    st = {}
+    if os.path.exists(STATS_PATH):
+        try:
+            with open(STATS_PATH, "r", encoding="utf-8") as f:
+                st = json.load(f)
+        except Exception:
+            st = {}
+    if not st:
+        st = dict(BASELINE)
+        st["records"] = []
+        try:
+            save_stats(st)
+        except Exception:
+            pass
+    for k, v in BASELINE.items():
+        st.setdefault(k, v)
+    st.setdefault("records", [])
+    return st
+
+
+def add_stat_record(rec):
+    st = load_stats()
+    st.setdefault("records", []).append(rec)
+    save_stats(st)
+
+
+def stats_summary():
+    st = load_stats()
+    today = time.strftime("%Y-%m-%d")
+    recs = st.get("records", [])
+    total = int(st.get("total_base", 0)) + len(recs)
+    base_cnt, base_sec = 0, 0.0
+    if today == st.get("today_base_date"):
+        base_cnt = int(st.get("today_base_count", 0) or 0)
+        base_sec = float(st.get("today_base_seconds", 0) or 0)
+    trecs = [r for r in recs if str(r.get("date") or str(r.get("time", ""))[:10]) == today]
+    cnt = base_cnt + len(trecs)
+    sec = base_sec + sum(float(r.get("seconds") or 0) for r in trecs)
+    eff = (cnt * 3600.0 / sec) if cnt and sec > 0 else 0.0
+    return total, cnt, eff, (sec / cnt if cnt else 0.0)
+
+
+def load_base_config():
+    cfg = {}
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
+                cfg = json.load(f)
+        except Exception:
+            cfg = {}
+    cfg.setdefault("server", "http://127.0.0.1:8188")
+    cfg.setdefault("checkpoint", "animagine-xl-4.0.safetensors")
+    cfg.setdefault("width", 1568)
+    cfg.setdefault("height", 672)
+    cfg.setdefault("steps", 28)
+    cfg.setdefault("cfg", 6.0)
+    cfg.setdefault("sampler_name", "euler_ancestral")
+    cfg.setdefault("scheduler", "normal")
+    cfg.setdefault("negative", "")
+    cfg.setdefault("resume", True)
+    cfg.setdefault("output_dir", "ComfyUI/ComfyUI/output")
+    cfg.setdefault("synced_dir", "")
+    cfg.setdefault("profiles", default_profiles())
+    profs = [p for p in cfg["profiles"] if isinstance(p, dict) and p.get("name")]
+    if not profs:
+        profs = default_profiles()
+    cfg["profiles"] = profs
+    if "profile" not in cfg:
+        cfg["profile"] = 1 if "8189" in str(cfg.get("server", "")) else 0
+    cfg["profile"] = max(0, min(int(cfg.get("profile") or 0), len(profs) - 1))
+    cfg.setdefault("custom_output_dir", "")
+    cfg.setdefault("upload", {})
+    cfg["upload"].setdefault("enabled", True)
+    cfg["upload"].setdefault("browser", "chrome")
+    cfg["upload"].setdefault("photos_url", "https://www.icloud.com/photos/")
+    cfg["upload"].setdefault("profile_dir", os.path.join(APP_DIR, ".chrome_icloud"))
+    cfg["upload"].setdefault("fallback_dir", os.path.join(APP_DIR, "待上传"))
+    cfg["upload"].setdefault("wait_seconds", 0)
+    # ---- 新结构：projects = [{name, characters:[{name/prompt/negative/count}]}] ----
+    # 旧结构 characters = [{name, prompts:[...]}] 会自动迁移成 项目→人物
+    projects = []
+    raw_projects = cfg.get("projects")
+    if isinstance(raw_projects, list) and raw_projects:
+        for pr in raw_projects:
+            if not isinstance(pr, dict):
+                continue
+            pname = str(pr.get("name") or "项目")
+            characters = []
+            for i, c in enumerate(pr.get("characters", []) or [], 1):
+                characters.append({
+                    "name": str(c.get("name") or ("人物%d" % i)),
+                    "prompt": str(c.get("prompt") or ""),
+                    "negative": str(c.get("negative") or ""),
+                    "count": max(1, int(c.get("count") or 1)),
+                })
+            if not characters:
+                characters = [{"name": "人物1", "prompt": "", "negative": "", "count": 4}]
+            projects.append({"name": pname, "characters": characters})
+    if not projects:
+        chars = cfg.get("characters") or default_chars()
+        for pj, ch in enumerate(chars, 1):
+            pname = str(ch.get("name") or ("项目%d" % pj))
+            characters = []
+            for i, pr in enumerate(ch.get("prompts", []) or [], 1):
+                characters.append({
+                    "name": "人物%d" % i,
+                    "prompt": str(pr.get("prompt") or pr.get("positive") or ""),
+                    "negative": str(pr.get("negative") or ""),
+                    "count": max(1, int(pr.get("count") or 1)),
+                })
+            if not characters:
+                characters = [{"name": "人物1", "prompt": "", "negative": "", "count": 4}]
+            projects.append({"name": pname, "characters": characters})
+    if "project" not in cfg:
+        names = [p["name"] for p in projects]
+        cfg["project"] = names.index("wuzang") if "wuzang" in names else 0
+    cfg["project"] = max(0, min(int(cfg.get("project") or 0), len(projects) - 1))
+    cfg["projects"] = projects
+    # 旧字段镜像（给命令行脚本兜底）：当前项目按旧格式写一份
+    cur_proj = projects[cfg["project"]]
+    cfg["characters"] = [{
+        "name": cur_proj["name"], "negative": "",
+        "prompts": [{"prompt": c["prompt"], "negative": c["negative"], "count": c["count"]}
+                    for c in cur_proj["characters"]],
+    }]
+    return cfg
+
+
+class PromptCard(QFrame):
+    def __init__(self, win, index, data):
+        super().__init__()
+        self.win = win
+        self.index = index
+        self.setObjectName("card")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
+
+        head = QHBoxLayout()
+        title = QLabel("人物%d" % (index + 1))
+        title.setObjectName("title")
+        head.addWidget(title)
+        head.addSpacing(18)
+        head.addWidget(QLabel("数目："))
+        self.spin = QSpinBox()
+        self.spin.setRange(1, 999)
+        self.spin.setValue(int(data.get("count", 4)))
+        self.spin.setFixedWidth(80)
+        head.addWidget(self.spin)
+        head.addStretch(1)
+        btn_del = QPushButton("删除")
+        btn_del.setObjectName("small")
+        btn_del.clicked.connect(lambda: win.remove_prompt(self.index))
+        head.addWidget(btn_del)
+        layout.addLayout(head)
+
+        row_pos = QHBoxLayout()
+        lab_pos = QLabel("正")
+        lab_pos.setFixedWidth(18)
+        row_pos.addWidget(lab_pos, 0, Qt.AlignTop)
+        self.pos_edit = QPlainTextEdit()
+        self.pos_edit.setPlainText(data.get("prompt", ""))
+        self.pos_edit.setPlaceholderText("正面提示词（英文标签，逗号分隔）")
+        self.pos_edit.setFixedHeight(70)
+        row_pos.addWidget(self.pos_edit, 1)
+        layout.addLayout(row_pos)
+
+        row_neg = QHBoxLayout()
+        lab_neg = QLabel("负")
+        lab_neg.setFixedWidth(18)
+        row_neg.addWidget(lab_neg, 0, Qt.AlignTop)
+        self.neg_edit = QPlainTextEdit()
+        self.neg_edit.setPlainText(data.get("negative", ""))
+        self.neg_edit.setPlaceholderText("负面提示词（留空则用配置里的通用负向）")
+        self.neg_edit.setFixedHeight(56)
+        row_neg.addWidget(self.neg_edit, 1)
+        layout.addLayout(row_neg)
+
+    def data(self):
+        return {
+            "prompt": self.pos_edit.toPlainText().strip(),
+            "negative": self.neg_edit.toPlainText().strip(),
+            "count": int(self.spin.value()),
+        }
+
+
+class GenerateWorker(QThread):
+    sig_log = Signal(str)
+    sig_progress = Signal(int, int)
+    sig_done = Signal(bool, list)
+
+    def __init__(self, cfg, state, jobs, stop_event, comfy_out, target_out):
+        super().__init__()
+        self.cfg = cfg
+        self.state = state
+        self.jobs = jobs
+        self.stop = stop_event
+        self.comfy_out = comfy_out
+        self.target_out = target_out
+
+    @staticmethod
+    def _unique_path(path):
+        if not os.path.exists(path):
+            return path
+        base, ext = os.path.splitext(path)
+        i = 1
+        while True:
+            p = "%s_%d%s" % (base, i, ext)
+            if not os.path.exists(p):
+                return p
+            i += 1
+
+    def run(self):
+        cfg = self.cfg
+        server = cfg["server"].rstrip("/")
+        client_id = str(uuid.uuid4())
+        done = self.state.setdefault("done", {})
+        new_files = []
+        completed = True
+        same_dir = os.path.normcase(os.path.abspath(self.comfy_out)) == os.path.normcase(os.path.abspath(self.target_out))
+
+        for idx, j in enumerate(self.jobs, 1):
+            if self.stop.is_set():
+                completed = False
+                break
+
+            key = j["key"]
+            if cfg.get("resume", True):
+                rec = done.get(key)
+                if rec:
+                    f = os.path.join(self.target_out, rec.get("file", ""))
+                    if rec.get("file") and os.path.exists(f):
+                        self.sig_progress.emit(idx, len(self.jobs))
+                        self.sig_log.emit("[%d/%d] 跳过（已完成） %s 人物%d" % (idx, len(self.jobs), j["char"], j["pi"]))
+                        continue
+
+            seed = random.randint(1, 2 ** 31 - 1)
+            graph = auto_gen.build_graph(cfg, j["prompt"], j["negative"], seed, j["prefix"])
+            try:
+                resp = auto_gen.post_json(server + "/prompt", {"prompt": graph, "client_id": client_id})
+            except Exception as e:
+                self.sig_log.emit("[错误] 提交失败：%s" % e)
+                completed = False
+                break
+
+            pid = resp["prompt_id"]
+            t0 = time.time()
+            hist = None
+            while time.time() - t0 < 1800:
+                if self.stop.is_set():
+                    break
+                try:
+                    h = auto_gen.get_json(server + "/history/" + pid)
+                except Exception:
+                    time.sleep(1)
+                    continue
+                if pid in h:
+                    hist = h[pid]
+                    break
+                time.sleep(1)
+
+            if hist is None:
+                self.sig_log.emit("[停止] %s 人物%d 已中止" % (j["char"], j["pi"]))
+                completed = False
+                break
+
+            names = []
+            for node_out in hist.get("outputs", {}).values():
+                for img in node_out.get("images", []):
+                    names.append(img.get("filename", "?"))
+
+            final_paths = []
+            for n in names:
+                src = os.path.join(self.comfy_out, n)
+                if not os.path.exists(src):
+                    continue
+                if same_dir:
+                    final_paths.append(src)
+                else:
+                    try:
+                        os.makedirs(self.target_out, exist_ok=True)
+                        dst = self._unique_path(os.path.join(self.target_out, n))
+                        shutil.move(src, dst)
+                        final_paths.append(dst)
+                    except Exception as e:
+                        self.sig_log.emit("[移动] %s" % e)
+            new_files.extend(final_paths)
+            final_names = [os.path.basename(p) for p in final_paths]
+
+            if final_names:
+                done[key] = {"file": final_names[0], "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+                try:
+                    auto_gen.save_state(self.state)
+                except Exception:
+                    pass
+                try:
+                    add_stat_record({
+                        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "date": time.strftime("%Y-%m-%d"),
+                        "seconds": round(time.time() - t0, 2),
+                        "project": j.get("char", ""),
+                        "char": j.get("pi"),
+                        "k": j.get("k"),
+                    })
+                except Exception:
+                    pass
+
+            self.sig_progress.emit(idx, len(self.jobs))
+            self.sig_log.emit("[%d/%d] %s 人物%d 第%d/%d张  %.1fs  %s" % (
+                idx, len(self.jobs), j["char"], j["pi"], j["k"], j["count"],
+                time.time() - t0, ", ".join(final_names) or "(未返回文件名)"))
+
+        self.sig_done.emit(completed, new_files)
+
+
+class UploadWorker(QThread):
+    sig_log = Signal(str)
+    sig_done = Signal(bool)
+
+    def __init__(self, files, synced_dir=""):
+        super().__init__()
+        self.files = files
+        self.synced_dir = synced_dir
+
+    def run(self):
+        py = os.path.join(APP_DIR, "ComfyUI", "python_embeded", "python.exe")
+        script = os.path.join(APP_DIR, "upload_icloud.py")
+        if not os.path.exists(py) or not os.path.exists(script):
+            self.sig_log.emit("[上传] 找不到上传组件：%s" % py)
+            self.sig_done.emit(False)
+            return
+        env = dict(os.environ)
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        try:
+            proc = subprocess.Popen(
+                [py, script, "--files"] + self.files,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                encoding="utf-8", errors="replace", env=env,
+                creationflags=0x08000000,
+            )
+            for line in proc.stdout:
+                line = line.rstrip()
+                if line:
+                    self.sig_log.emit(line)
+            code = proc.wait()
+            if code == 0 and self.synced_dir:
+                moved = 0
+                try:
+                    os.makedirs(self.synced_dir, exist_ok=True)
+                    for f in self.files:
+                        try:
+                            if os.path.exists(f):
+                                shutil.move(f, os.path.join(self.synced_dir, os.path.basename(f)))
+                                moved += 1
+                        except Exception as e:
+                            self.sig_log.emit("[移动] %s" % e)
+                    self.sig_log.emit("已把 %d 张上传完成的图移到：%s" % (moved, self.synced_dir))
+                except Exception as e:
+                    self.sig_log.emit("[移动] %s" % e)
+            self.sig_done.emit(code == 0)
+        except Exception as e:
+            self.sig_log.emit("[上传] 启动失败：%s" % e)
+            self.sig_done.emit(False)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("批量生图")
+        self.resize(1020, 800)
+        self.cfg = load_base_config()
+        self.projects = self.cfg["projects"]
+        self.pidx = int(self.cfg["project"])
+        self.chars = self.projects[self.pidx]["characters"]
+        self.cards = []
+        self.worker = None
+        self.uploader = None
+        self.stop_event = threading.Event()
+        self._loading = False
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        # ---------------- 顶部：人物 & 参数 ----------------
+        top = QHBoxLayout()
+        top.addWidget(QLabel("项目："))
+        self.combo = QComboBox()
+        self.combo.setMinimumWidth(160)
+        self.combo.currentIndexChanged.connect(self.on_char_changed)
+        top.addWidget(self.combo)
+        btn_add_char = QPushButton("＋项目")
+        btn_add_char.clicked.connect(self.add_char)
+        top.addWidget(btn_add_char)
+        btn_del_char = QPushButton("－项目")
+        btn_del_char.clicked.connect(self.remove_char)
+        top.addWidget(btn_del_char)
+        top.addSpacing(16)
+
+        top.addWidget(QLabel("宽"))
+        self.sp_w = QSpinBox(); self.sp_w.setRange(64, 8192); self.sp_w.setSingleStep(64)
+        self.sp_w.setValue(int(self.cfg["width"])); self.sp_w.setFixedWidth(78)
+        top.addWidget(self.sp_w)
+        top.addWidget(QLabel("高"))
+        self.sp_h = QSpinBox(); self.sp_h.setRange(64, 8192); self.sp_h.setSingleStep(64)
+        self.sp_h.setValue(int(self.cfg["height"])); self.sp_h.setFixedWidth(78)
+        top.addWidget(self.sp_h)
+        top.addWidget(QLabel("步数"))
+        self.sp_steps = QSpinBox(); self.sp_steps.setRange(1, 150)
+        self.sp_steps.setValue(int(self.cfg["steps"])); self.sp_steps.setFixedWidth(64)
+        top.addWidget(self.sp_steps)
+        top.addWidget(QLabel("CFG"))
+        self.sp_cfg = QDoubleSpinBox(); self.sp_cfg.setRange(0.5, 20.0); self.sp_cfg.setSingleStep(0.5)
+        self.sp_cfg.setValue(float(self.cfg["cfg"])); self.sp_cfg.setFixedWidth(70)
+        top.addWidget(self.sp_cfg)
+        top.addStretch(1)
+        root.addLayout(top)
+
+        top2 = QHBoxLayout()
+        self.chk_upload = QCheckBox("完成后自动上传到 iCloud（已停用，请手动上传）")
+        self.chk_upload.setChecked(False)
+        self.chk_upload.setEnabled(False)
+        top2.addWidget(self.chk_upload)
+        self.chk_resume = QCheckBox("断点续跑（跳过已完成的）")
+        self.chk_resume.setChecked(bool(self.cfg.get("resume", True)))
+        top2.addWidget(self.chk_resume)
+        top2.addSpacing(16)
+        top2.addWidget(QLabel("模型/环境："))
+        self.model_combo = QComboBox()
+        self.model_combo.setMinimumWidth(280)
+        for p in self.cfg["profiles"]:
+            self.model_combo.addItem(p["name"])
+        self.model_combo.setCurrentIndex(int(self.cfg["profile"]))
+        self.model_combo.currentIndexChanged.connect(self.on_model_changed)
+        top2.addWidget(self.model_combo)
+        top2.addStretch(1)
+        root.addLayout(top2)
+
+        top3 = QHBoxLayout()
+        top3.addWidget(QLabel("出图目录："))
+        self.edit_out = QLineEdit()
+        self.edit_out.setReadOnly(True)
+        top3.addWidget(self.edit_out, 1)
+        btn_out = QPushButton("选择...")
+        btn_out.clicked.connect(self.browse_output)
+        top3.addWidget(btn_out)
+        btn_out_reset = QPushButton("恢复默认")
+        btn_out_reset.clicked.connect(self.reset_output)
+        top3.addWidget(btn_out_reset)
+        root.addLayout(top3)
+
+        stats_row = QHBoxLayout()
+        self.lbl_stats = QLabel("统计加载中...")
+        self.lbl_stats.setObjectName("stats")
+        stats_row.addWidget(self.lbl_stats)
+        stats_row.addStretch(1)
+        root.addLayout(stats_row)
+
+        # ---------------- 中间：提示词列表 ----------------
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.cards_host = QWidget()
+        self.cards_layout = QVBoxLayout(self.cards_host)
+        self.cards_layout.setContentsMargins(2, 2, 2, 2)
+        self.cards_layout.setSpacing(10)
+        self.cards_layout.addStretch(1)
+        self.scroll.setWidget(self.cards_host)
+        root.addWidget(self.scroll, 1)
+
+        add_row = QHBoxLayout()
+        btn_add_prompt = QPushButton("＋ 添加人物")
+        btn_add_prompt.clicked.connect(self.add_prompt)
+        add_row.addWidget(btn_add_prompt)
+        btn_clear = QPushButton("一键清空")
+        btn_clear.clicked.connect(self.clear_current)
+        add_row.addWidget(btn_clear)
+        add_row.addStretch(1)
+        root.addLayout(add_row)
+
+        # ---------------- 底部：运行控制 ----------------
+        run_row = QHBoxLayout()
+        self.btn_start = QPushButton("开始生成")
+        self.btn_start.setObjectName("primary")
+        self.btn_start.clicked.connect(self.start_run)
+        run_row.addWidget(self.btn_start)
+        self.btn_stop = QPushButton("停止")
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self.stop_run)
+        run_row.addWidget(self.btn_stop)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        run_row.addWidget(self.progress, 1)
+        self.lbl_status = QLabel("就绪")
+        self.lbl_status.setMinimumWidth(110)
+        run_row.addWidget(self.lbl_status)
+        root.addLayout(run_row)
+
+        self.log_edit = QPlainTextEdit()
+        self.log_edit.setReadOnly(True)
+        self.log_edit.setFixedHeight(150)
+        self.log_edit.setPlaceholderText("运行日志...")
+        root.addWidget(self.log_edit)
+
+        self.apply_style()
+
+        # 初始化人物下拉
+        self.refresh_combo()
+        self.load_char(0)
+        self.update_output_display()
+        self.update_stats_label()
+
+    def update_stats_label(self):
+        try:
+            total, cnt, eff, avg = stats_summary()
+            if eff > 0:
+                self.lbl_stats.setText("累计已出 %d 张 ｜ 今日 %d 张 ｜ 效率约 %.0f 张/小时（平均 %.1f 秒/张）" % (total, cnt, eff, avg))
+            else:
+                self.lbl_stats.setText("累计已出 %d 张 ｜ 今日 %d 张 ｜ 效率 —" % (total, cnt))
+        except Exception:
+            pass
+
+    # ---------------- 样式 ----------------
+    def apply_style(self):
+        self.setStyleSheet("""
+            QMainWindow, QWidget { background: #f5f5f5; }
+            QLabel { font-size: 14px; color: #222; }
+            QLabel#title { font-weight: bold; }
+            QFrame#card { background: #ffffff; border: 1px solid #d9d9d9; border-radius: 8px; }
+            QPlainTextEdit {
+                background: #ffffff; border: 1px solid #cfcfcf; border-radius: 4px;
+                padding: 4px; font-size: 13px;
+            }
+            QPushButton {
+                padding: 6px 14px; border: 1px solid #c0c0c0; border-radius: 4px;
+                background: #ffffff; font-size: 14px;
+            }
+            QPushButton:hover { background: #eef5ff; border-color: #4a90d9; }
+            QPushButton:disabled { color: #999; background: #eeeeee; }
+            QPushButton#primary { background: #2f7bd6; color: white; border-color: #2f7bd6; font-weight: bold; }
+            QPushButton#primary:hover { background: #2568b8; }
+            QPushButton#primary:disabled { background: #9dbfe8; border-color: #9dbfe8; color: #f2f2f2; }
+            QPushButton#small { padding: 3px 10px; font-size: 12px; }
+            QScrollArea { background: #f5f5f5; }
+        """)
+
+    # ---------------- 模型/环境 & 出图目录 ----------------
+    def on_model_changed(self, idx):
+        if self._loading or idx < 0:
+            return
+        self.cfg["profile"] = idx
+        self.update_output_display()
+        self.save_config()
+
+    def browse_output(self):
+        start = self.cfg.get("custom_output_dir") or self.edit_out.text() or ""
+        d = QFileDialog.getExistingDirectory(self, "选择出图文件夹（未同步）", start)
+        if d:
+            self.cfg["custom_output_dir"] = d.replace("\\", "/")
+            self.update_output_display()
+            self.save_config()
+
+    def reset_output(self):
+        self.cfg["custom_output_dir"] = ""
+        self.update_output_display()
+        self.save_config()
+
+    def update_output_display(self):
+        try:
+            _comfy, target, synced = effective_paths(self.collect_config())
+        except Exception:
+            target, synced = "", ""
+        self.edit_out.setText(target)
+        self.edit_out.setToolTip("新图会保存到这里；上传成功后移到：%s" % (synced or "（不自动移动）"))
+
+    def ensure_comfyui(self, cfg, prof):
+        """连不上就自动启动对应端的 ComfyUI 并等待就绪。"""
+        server = cfg["server"].rstrip("/")
+
+        def alive():
+            try:
+                auto_gen.get_json(server + "/system_stats")
+                return True
+            except Exception:
+                return False
+
+        if alive():
+            return True
+
+        bat = prof.get("start_bat") or default_start_bat(prof)
+        if bat and os.path.exists(bat):
+            self.append_log("ComfyUI 未运行，正在自动启动（%s）..." % prof.get("name", ""))
+            self.lbl_status.setText("正在启动 ComfyUI...")
+            try:
+                subprocess.Popen(["cmd", "/c", bat], cwd=os.path.dirname(bat),
+                                 creationflags=subprocess.CREATE_NEW_CONSOLE)
+            except Exception as e:
+                self.append_log("[错误] 启动 ComfyUI 失败：%s" % e)
+            t0 = time.time()
+            while time.time() - t0 < 180:
+                QApplication.processEvents()
+                self.lbl_status.setText("正在启动 ComfyUI... %ds" % int(time.time() - t0))
+                if alive():
+                    self.append_log("ComfyUI 已就绪")
+                    self.lbl_status.setText("就绪")
+                    return True
+                time.sleep(1.5)
+            self.lbl_status.setText("就绪")
+            self.append_log("[错误] ComfyUI 启动超时（180 秒）")
+            return False
+        self.append_log("[错误] 找不到 ComfyUI 启动脚本：%s" % (bat or "（未配置）"))
+        return False
+
+    # ---------------- 人物与卡片 ----------------
+    def refresh_combo(self):
+        self._loading = True
+        self.combo.clear()
+        for pr in self.projects:
+            self.combo.addItem(pr["name"])
+        idx = max(0, min(self.pidx, self.combo.count() - 1))
+        self.combo.setCurrentIndex(idx)
+        self.pidx = idx
+        self._loading = False
+
+    def on_char_changed(self, idx):
+        if self._loading or idx < 0:
+            return
+        self.save_ui()
+        self.pidx = idx
+        self.cfg["project"] = idx
+        self.chars = self.projects[idx]["characters"]
+        self.load_char()
+        self.save_config()
+
+    def load_char(self, idx=None):
+        for c in self.cards:
+            c.setParent(None)
+            c.deleteLater()
+        self.cards = []
+        for i, p in enumerate(self.chars):
+            self.add_card_widget(i, p)
+        if self.cards_layout.count() < len(self.cards) + 1:
+            self.cards_layout.addStretch(1)
+
+    def add_card_widget(self, index, data):
+        card = PromptCard(self, index, data)
+        # 插到 stretch 之前
+        self.cards_layout.insertWidget(self.cards_layout.count() - 1, card)
+        self.cards.append(card)
+
+    def save_ui(self):
+        self.chars = self.projects[self.pidx]["characters"]
+        self.chars[:] = [dict(name="人物%d" % (i + 1), **c.data()) for i, c in enumerate(self.cards)]
+
+    def save_config(self):
+        try:
+            cfg = self.collect_config()
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            self.append_log("[警告] 保存配置失败：%s" % e)
+
+    def clear_current(self):
+        ret = QMessageBox.question(self, "一键清空", "确定清空当前项目里的所有人物？")
+        if ret != QMessageBox.Yes:
+            return
+        self.chars[:] = [{"name": "人物1", "prompt": "", "negative": "", "count": 4}]
+        self.load_char()
+        self.save_config()
+        self.append_log("已清空当前项目的人物")
+
+    def add_prompt(self):
+        # 「＋ 添加人物」：给当前项目加一个人物卡片
+        self.save_ui()
+        self.chars.append({"name": "人物%d" % (len(self.chars) + 1),
+                           "prompt": "", "negative": "", "count": 4})
+        self.load_char()
+        self.save_config()
+
+    def remove_prompt(self, index):
+        self.save_ui()
+        if len(self.chars) <= 1:
+            QMessageBox.information(self, "提示", "至少保留一个人物。")
+            return
+        del self.chars[index]
+        self.load_char()
+        self.save_config()
+
+    def add_char(self):
+        # 「＋项目」：新建一个项目，项目内独立跑，不会串到别的项目
+        name, ok = QInputDialog.getText(self, "新建项目", "项目名（也会作为文件名前缀）：")
+        if not ok or not name.strip():
+            return
+        name = name.strip()
+        if any(p["name"] == name for p in self.projects):
+            QMessageBox.information(self, "提示", "已经有同名项目了，换个名字。")
+            return
+        self.save_ui()
+        self.projects.append({"name": name, "characters": [
+            {"name": "人物1", "prompt": "", "negative": "", "count": 4}]})
+        self.pidx = len(self.projects) - 1
+        self.cfg["project"] = self.pidx
+        self.chars = self.projects[self.pidx]["characters"]
+        self.refresh_combo()
+        self.load_char()
+        self.save_config()
+
+    def remove_char(self):
+        if len(self.projects) <= 1:
+            QMessageBox.information(self, "提示", "至少保留一个项目。")
+            return
+        name = self.projects[self.pidx]["name"]
+        ret = QMessageBox.question(self, "删除项目", "确定删除项目「%s」及其全部人物？" % name)
+        if ret != QMessageBox.Yes:
+            return
+        self.save_ui()
+        del self.projects[self.pidx]
+        self.pidx = max(0, self.pidx - 1)
+        self.cfg["project"] = self.pidx
+        self.chars = self.projects[self.pidx]["characters"]
+        self.refresh_combo()
+        self.load_char()
+        self.save_config()
+
+    # ---------------- 运行 ----------------
+    def append_log(self, text):
+        self.log_edit.appendPlainText(text)
+
+    def collect_config(self):
+        self.save_ui()
+        cfg = copy.deepcopy(self.cfg)
+        cfg["profile"] = int(self.model_combo.currentIndex())
+        cfg["custom_output_dir"] = self.cfg.get("custom_output_dir", "")
+        cfg["width"] = int(self.sp_w.value())
+        cfg["height"] = int(self.sp_h.value())
+        cfg["steps"] = int(self.sp_steps.value())
+        cfg["cfg"] = float(self.sp_cfg.value())
+        cfg["resume"] = bool(self.chk_resume.isChecked())
+        cfg["upload"]["enabled"] = bool(self.chk_upload.isChecked())
+        cfg["projects"] = copy.deepcopy(self.projects)
+        cfg["project"] = int(self.pidx)
+        # 兼容旧字段（给命令行脚本兜底）：只镜像当前项目
+        cur = self.projects[self.pidx]
+        cfg["characters"] = [{
+            "name": cur["name"], "negative": "",
+            "prompts": [{"prompt": c["prompt"], "negative": c["negative"], "count": c["count"]}
+                        for c in cur["characters"]],
+        }]
+        return cfg
+
+    def start_run(self):
+        cfg = self.collect_config()
+        prof = pick_profile(cfg)
+        cfg["server"] = prof.get("server", cfg["server"])
+        cfg["checkpoint"] = prof.get("checkpoint", cfg["checkpoint"])
+        comfy_out, target_out, synced = effective_paths(cfg)
+        self._server = cfg["server"]
+        self._synced = synced
+
+        # 只跑当前选中的项目（不同项目互不干扰）
+        proj = cfg["projects"][int(cfg["project"])]
+        pname = proj["name"]
+        jobs = []
+        for i, ch in enumerate(proj["characters"], 1):
+            if not ch["prompt"].strip():
+                continue
+            cnt = max(1, int(ch["count"]))
+            neg = ch["negative"].strip() or cfg["negative"]
+            for k in range(1, cnt + 1):
+                jobs.append({
+                    "key": "%s|%s|%d|%d" % (prof.get("name", ""), pname, i, k),
+                    "char": pname, "pi": i, "k": k, "count": cnt,
+                    "prompt": ch["prompt"].strip(), "negative": neg,
+                    "prefix": "%s_%02d" % (auto_gen.safe_name(pname), i),
+                })
+
+        if not jobs:
+            QMessageBox.warning(self, "提示", "没有可生成的内容：请至少填一条正面提示词。")
+            return
+
+        # 先确认 ComfyUI 在不在；不在就自动启动
+        if not self.ensure_comfyui(cfg, prof):
+            QMessageBox.warning(self, "连不上 ComfyUI",
+                                "自动启动 ComfyUI 失败。\n"
+                                "请手动启动：C盘版双击 启动ComfyUI.lnk（8188），\n"
+                                "E盘版双击 E:\\createpicture 里的 启动ComfyUI.lnk（8189）。")
+            return
+
+        # 出图目录准备
+        for d in (comfy_out, target_out):
+            try:
+                os.makedirs(d, exist_ok=True)
+            except Exception:
+                pass
+
+        # 保存配置，方便下次打开
+        try:
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            self.append_log("[警告] 保存配置失败：%s" % e)
+
+        state = auto_gen.load_state(cfg) if cfg.get("resume", True) else {"done": {}}
+
+        self.stop_event = threading.Event()
+        self.btn_start.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.progress.setRange(0, len(jobs))
+        self.progress.setValue(0)
+        self.lbl_status.setText("生成中 0/%d" % len(jobs))
+        self.append_log("—— 开始：%d 张任务 ——" % len(jobs))
+        self.append_log("模型：%s" % prof.get("name", ""))
+        self.append_log("项目：%s" % pname)
+        self.append_log("出图目录：%s" % target_out)
+
+        self.worker = GenerateWorker(cfg, state, jobs, self.stop_event, comfy_out, target_out)
+        self.worker.sig_log.connect(self.append_log)
+        self.worker.sig_progress.connect(self.on_progress)
+        self.worker.sig_done.connect(self.on_generated)
+        self.worker.start()
+
+    def on_progress(self, idx, total):
+        self.progress.setValue(idx)
+        self.lbl_status.setText("生成中 %d/%d" % (idx, total))
+        self.update_stats_label()
+
+    def on_generated(self, completed, files):
+        self.lbl_status.setText("生成完成" if completed else "已停止")
+        self.append_log("—— 生成结束，新生成 %d 张 ——" % len(files))
+        self.btn_stop.setEnabled(False)
+
+        if completed and self.chk_upload.isChecked() and files:
+            self.lbl_status.setText("上传中...")
+            self.uploader = UploadWorker(files, getattr(self, "_synced", ""))
+            self.uploader.sig_log.connect(self.append_log)
+            self.uploader.sig_done.connect(self.on_upload_done)
+            self.uploader.start()
+        else:
+            if completed and self.chk_upload.isChecked() and not files:
+                self.append_log("本次没有新生成的图，跳过上传。")
+            self.btn_start.setEnabled(True)
+
+    def on_upload_done(self, ok):
+        self.lbl_status.setText("全部完成" if ok else "上传未完成")
+        self.append_log("—— 上传%s ——" % ("完成" if ok else "未完成（图片已保留或复制到「待上传」）"))
+        self.btn_start.setEnabled(True)
+
+    def stop_run(self):
+        self.stop_event.set()
+        self.append_log("请求停止（等当前这张结束）...")
+        try:
+            server = getattr(self, "_server", self.cfg["server"]).rstrip("/")
+            auto_gen.post_json(server + "/interrupt", {})
+        except Exception:
+            pass
+
+    def closeEvent(self, event):
+        self.save_config()
+        if self.worker and self.worker.isRunning():
+            ret = QMessageBox.question(self, "退出", "还在生成中，确定退出？已完成的图会保留。")
+            if ret != QMessageBox.Yes:
+                event.ignore()
+                return
+            self.stop_event.set()
+            try:
+                server = getattr(self, "_server", self.cfg["server"]).rstrip("/")
+                auto_gen.post_json(server + "/interrupt", {})
+            except Exception:
+                pass
+            self.worker.wait(8000)
+        event.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setFont(QFont("Microsoft YaHei UI", 10))
+    win = MainWindow()
+    win.show()
+    if "--smoke" in sys.argv:
+        QTimer.singleShot(1500, app.quit)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
