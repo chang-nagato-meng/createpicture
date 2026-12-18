@@ -1,0 +1,524 @@
+# -*- coding: utf-8 -*-
+"""SQLite index + search for generated images (disposable cache built from PNG/sidecar)."""
+import io
+import json
+import os
+import sqlite3
+import sys
+import time
+
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+if _APP_DIR not in sys.path:
+    sys.path.insert(0, _APP_DIR)
+
+import image_meta
+
+DEFAULT_DB_PATH = r"C:\Users\17797\Desktop\createpicture\图库索引.sqlite"
+DEFAULT_CONFIG_PATH = r"C:\Users\17797\Desktop\createpicture\配置.json"
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS images (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sha256 TEXT UNIQUE,
+    path TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    size INTEGER,
+    mtime REAL,
+    project_index INTEGER,
+    project_name TEXT,
+    char_index INTEGER,
+    char_name TEXT,
+    k INTEGER,
+    prompt TEXT,
+    negative TEXT,
+    seed INTEGER,
+    model TEXT,
+    profile TEXT,
+    loras_json TEXT,
+    params_json TEXT,
+    created_at TEXT,
+    metadata_source TEXT,
+    comfy_prompt_id TEXT,
+    prompt_norm TEXT,
+    indexed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS image_loras (
+    image_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    strength REAL,
+    FOREIGN KEY(image_id) REFERENCES images(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_images_prompt ON images(prompt_norm);
+CREATE INDEX IF NOT EXISTS idx_images_seed ON images(seed);
+CREATE INDEX IF NOT EXISTS idx_images_project ON images(project_name);
+CREATE INDEX IF NOT EXISTS idx_images_char ON images(char_name);
+CREATE INDEX IF NOT EXISTS idx_images_model ON images(model);
+CREATE INDEX IF NOT EXISTS idx_loras_name ON image_loras(name);
+"""
+
+
+def _connect(db_path):
+    db_path = db_path or DEFAULT_DB_PATH
+    os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+    con = sqlite3.connect(db_path, timeout=30)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=30000")
+    con.execute("PRAGMA foreign_keys=ON")
+    return con
+
+
+def ensure_schema(con):
+    con.executescript(SCHEMA_SQL)
+
+
+def load_config(config_path=None):
+    path = config_path or DEFAULT_CONFIG_PATH
+    try:
+        with io.open(path, encoding="utf-8-sig") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _add_root(dirs, p, parent=False):
+    if not p:
+        return
+    try:
+        p = os.path.abspath(os.path.expanduser(str(p)))
+    except Exception:
+        return
+    if os.path.isdir(p):
+        dirs.append(p)
+    if parent:
+        par = os.path.dirname(p)
+        if par and par != p and os.path.isdir(par):
+            if os.path.basename(par).lower() not in ("desktop", "documents", "users", "windows", "program files"):
+                dirs.append(par)
+
+
+def default_roots(cfg=None):
+    """Auto-discover output dirs from config, including parent folders for older images."""
+    if cfg is None:
+        cfg = load_config()
+    dirs = []
+    _add_root(dirs, cfg.get("custom_output_dir"), parent=True)
+    _add_root(dirs, cfg.get("output_dir"), parent=True)
+    for prof in (cfg.get("profiles") or []):
+        _add_root(dirs, prof.get("output_dir"), parent=True)
+        _add_root(dirs, prof.get("synced_dir"), parent=True)
+        _add_root(dirs, prof.get("comfy_output"))
+    # Known orphan/fallback folders on this local setup.
+    for extra in (
+        r"C:\Users\17797\Desktop\createpicture\ComfyUI\ComfyUI\output",
+        r"E:\createpicture\ComfyUI\ComfyUI\output",
+        r"C:\Users\17797\Desktop\createpicture\待上传",
+        r"E:\createpicture\待上传",
+    ):
+        _add_root(dirs, extra)
+    # de-dupe and drop nested duplicates
+    clean = []
+    for d in sorted(set(dirs), key=lambda x: len(x)):
+        nd = os.path.normcase(d)
+        if any(nd.startswith(os.path.normcase(c) + os.sep) for c in clean):
+            continue
+        clean.append(d)
+    return clean
+
+
+def iter_image_files(roots):
+    seen = set()
+    out = []
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            for fn in filenames:
+                if not fn.lower().endswith(image_meta.IMAGE_EXTS):
+                    continue
+                p = os.path.abspath(os.path.join(dirpath, fn))
+                key = os.path.normcase(p)
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(p)
+    return out
+
+
+def _score(rec):
+    s = 0
+    if rec.get("metadata_source") == "sidecar":
+        s += 100
+    if rec.get("project_name") or rec.get("project_index"):
+        s += 30
+    if rec.get("char_name") or rec.get("char_index"):
+        s += 20
+    if "comfyui" not in rec.get("path", "").lower():
+        s += 10
+    return s
+
+
+def record_from_path(path, projects=None):
+    meta = image_meta.read_image_meta(path, projects)
+    try:
+        st = os.stat(path)
+        size, mtime = st.st_size, st.st_mtime
+    except OSError:
+        size, mtime = None, None
+    try:
+        sha = image_meta.sha256_file(path)
+    except Exception:
+        sha = None
+    proj = meta.get("project") or {}
+    ch = meta.get("character") or {}
+    loras = meta.get("loras") or []
+    params = meta.get("params") or {}
+    return {
+        "sha256": sha,
+        "path": os.path.abspath(path),
+        "filename": os.path.basename(path),
+        "size": size,
+        "mtime": mtime,
+        "project_index": proj.get("index"),
+        "project_name": proj.get("name") or "",
+        "char_index": ch.get("index"),
+        "char_name": ch.get("name") or "",
+        "k": ch.get("k"),
+        "prompt": meta.get("prompt") or "",
+        "negative": meta.get("negative") or "",
+        "seed": meta.get("seed"),
+        "model": meta.get("model") or "",
+        "profile": meta.get("profile") or "",
+        "loras": loras,
+        "params": params,
+        "created_at": meta.get("created_at") or "",
+        "metadata_source": meta.get("_source") or "none",
+        "comfy_prompt_id": meta.get("comfy_prompt_id") or "",
+        "prompt_norm": image_meta.normalize_text(meta.get("prompt") or ""),
+        "_meta": meta,
+    }
+
+
+def _insert_record(con, rec, now):
+    cur = con.execute(
+        """INSERT INTO images(sha256,path,filename,size,mtime,project_index,project_name,
+             char_index,char_name,k,prompt,negative,seed,model,profile,loras_json,params_json,
+             created_at,metadata_source,comfy_prompt_id,prompt_norm,indexed_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (rec.get("sha256"), rec["path"], rec["filename"], rec.get("size"), rec.get("mtime"),
+         rec.get("project_index"), rec.get("project_name"), rec.get("char_index"),
+         rec.get("char_name"), rec.get("k"), rec.get("prompt"), rec.get("negative"),
+         rec.get("seed"), rec.get("model"), rec.get("profile"),
+         json.dumps(rec.get("loras") or [], ensure_ascii=False),
+         json.dumps(rec.get("params") or {}, ensure_ascii=False),
+         rec.get("created_at"), rec.get("metadata_source"), rec.get("comfy_prompt_id"),
+         rec.get("prompt_norm"), now))
+    iid = cur.lastrowid
+    for l in (rec.get("loras") or []):
+        con.execute("INSERT INTO image_loras(image_id,name,strength) VALUES(?,?,?)",
+                    (iid, str(l.get("name") or ""), l.get("strength")))
+    return iid
+
+
+def rebuild_index(db_path=None, roots=None, config_path=None, progress=None):
+    """Scan roots from scratch; de-dupe by content hash; rebuild disposable SQLite index."""
+    db_path = db_path or DEFAULT_DB_PATH
+    t0 = time.time()
+    cfg = load_config(config_path)
+    roots = list(roots) if roots is not None else default_roots(cfg)
+    projects = cfg.get("projects") or []
+    files = iter_image_files(roots)
+    total = len(files)
+    groups = {}
+    errors = 0
+    with_meta = 0
+    for n, path in enumerate(files, 1):
+        try:
+            rec = record_from_path(path, projects)
+            if rec.get("sha256"):
+                key = rec["sha256"]
+            else:
+                key = "path:" + os.path.normcase(rec["path"])
+            groups.setdefault(key, []).append(rec)
+            if rec.get("metadata_source") != "none":
+                with_meta += 1
+        except Exception:
+            errors += 1
+        if progress and (n % 50 == 0 or n == total):
+            try:
+                progress(n, total)
+            except Exception:
+                pass
+    unique = []
+    duplicates = 0
+    for key, recs in groups.items():
+        duplicates += max(0, len(recs) - 1)
+        recs.sort(key=lambda r: (_score(r), r.get("mtime") or 0), reverse=True)
+        unique.append(recs[0])
+    # prefer newer images first for UI
+    unique.sort(key=lambda r: (r.get("mtime") or 0), reverse=True)
+    now = image_meta.now_str()
+    con = _connect(db_path)
+    try:
+        ensure_schema(con)
+        con.execute("BEGIN")
+        con.execute("DELETE FROM image_loras")
+        con.execute("DELETE FROM images")
+        for rec in unique:
+            _insert_record(con, rec, now)
+        stats = {
+            "total_files": total,
+            "unique_images": len(unique),
+            "duplicates": duplicates,
+            "with_meta": sum(1 for r in unique if r.get("metadata_source") != "none"),
+            "missing_meta": sum(1 for r in unique if r.get("metadata_source") == "none"),
+            "errors": errors,
+            "elapsed": round(time.time() - t0, 2),
+            "last_scan": now,
+            "roots": roots,
+        }
+        for k, v in stats.items():
+            con.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                        (str(k), json.dumps(v, ensure_ascii=False)))
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+    stats["db_path"] = db_path
+    return stats
+
+
+def upsert_generated(image_path, db_path=None):
+    """Insert/update one freshly generated image (called by GenerateWorker after sidecar write)."""
+    db_path = db_path or DEFAULT_DB_PATH
+    if not image_path or not os.path.exists(image_path):
+        return None
+    rec = record_from_path(image_path)
+    now = image_meta.now_str()
+    con = _connect(db_path)
+    try:
+        ensure_schema(con)
+        con.execute("BEGIN")
+        row = None
+        if rec.get("sha256"):
+            row = con.execute("SELECT id, path, metadata_source FROM images WHERE sha256=?",
+                              (rec["sha256"],)).fetchone()
+        if row is not None:
+            old = {"path": row["path"], "metadata_source": row["metadata_source"],
+                   "project_name": "", "project_index": None, "char_name": "", "char_index": None,
+                   "prompt": "", "seed": None, "model": ""}
+            if _score(rec) > _score(old) and os.path.normcase(row["path"]) != os.path.normcase(rec["path"]):
+                con.execute("DELETE FROM image_loras WHERE image_id=?", (row["id"],))
+                con.execute("DELETE FROM images WHERE id=?", (row["id"],))
+                _insert_record(con, rec, now)
+        else:
+            _insert_record(con, rec, now)
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+    return rec["path"]
+
+
+def _like_pattern(text):
+    text = image_meta.normalize_text(text)
+    return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def _parse_lora_query(text):
+    if not text:
+        return []
+    parts = []
+    for raw in str(text).replace("，", ",").replace("、", ",").replace("\n", ",").split(","):
+        raw = raw.strip()
+        if raw:
+            parts.append(raw)
+    return parts
+
+
+def _lora_set_matches(recorded_names, query_tokens, exact):
+    """Case-insensitive matching; tokens are substrings of recorded LoRA names.
+
+    exact=True also requires no extra LoRA in the record (bijection).
+    """
+    if not query_tokens:
+        return True
+    rec = [str(n or "").casefold() for n in recorded_names]
+    q = [str(n or "").casefold() for n in query_tokens]
+    if not exact:
+        return all(any(tok in name for name in rec) for tok in q)
+    if len(rec) != len(q):
+        return False
+    used = set()
+
+    def bt(i):
+        if i == len(q):
+            return True
+        for j, name in enumerate(rec):
+            if j in used:
+                continue
+            if q[i] in name:
+                used.add(j)
+                if bt(i + 1):
+                    return True
+                used.remove(j)
+        return False
+
+    return bt(0)
+
+
+def search_images(db_path=None, prompt="", exact_prompt=False, lora_text="", exact_loras=False,
+                  seed="", project="", character="", model="", limit=300):
+    """Search indexed images. Prompt matching is case-insensitive/whitespace-normalized."""
+    db_path = db_path or DEFAULT_DB_PATH
+    lora_names = _parse_lora_query(lora_text)
+    where = []
+    params = []
+    if str(prompt or "").strip():
+        if exact_prompt:
+            where.append("prompt_norm = ?")
+            params.append(image_meta.normalize_text(prompt))
+        else:
+            where.append("prompt_norm LIKE ? ESCAPE '\\'")
+            params.append(_like_pattern(prompt))
+    if str(seed or "").strip():
+        try:
+            seed_val = int(str(seed).strip())
+        except ValueError:
+            return []
+        where.append("seed = ?")
+        params.append(seed_val)
+    if str(project or "").strip():
+        where.append("project_name LIKE ? ESCAPE '\\'")
+        params.append(_like_pattern(project))
+    if str(character or "").strip():
+        where.append("char_name LIKE ? ESCAPE '\\'")
+        params.append(_like_pattern(character))
+    if str(model or "").strip():
+        where.append("model LIKE ? ESCAPE '\\'")
+        params.append(_like_pattern(model))
+    for name in lora_names:
+        where.append("EXISTS (SELECT 1 FROM image_loras il WHERE il.image_id = images.id AND il.name LIKE ? ESCAPE '\\')")
+        params.append(_like_pattern(name))
+    sql = "SELECT * FROM images"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY mtime DESC, id DESC"
+    con = _connect(db_path)
+    try:
+        ensure_schema(con)
+        rows = con.execute(sql, params).fetchall()
+        if not rows:
+            return []
+        ids = [r["id"] for r in rows]
+        marks = ",".join("?" for _ in ids)
+        lmap = {}
+        for lr in con.execute(
+                "SELECT image_id,name,strength FROM image_loras WHERE image_id IN (%s) ORDER BY rowid" % marks,
+                ids):
+            lmap.setdefault(lr["image_id"], []).append(
+                {"name": lr["name"], "strength": lr["strength"]})
+        out = []
+        for r in rows:
+            loras = lmap.get(r["id"], [])
+            if exact_loras and lora_names:
+                if not _lora_set_matches([l.get("name") for l in loras], lora_names, True):
+                    continue
+            try:
+                params_obj = json.loads(r["params_json"] or "{}")
+            except Exception:
+                params_obj = {}
+            out.append({
+                "id": r["id"], "path": r["path"], "filename": r["filename"],
+                "sha256": r["sha256"], "size": r["size"], "mtime": r["mtime"],
+                "project_index": r["project_index"], "project_name": r["project_name"] or "",
+                "char_index": r["char_index"], "char_name": r["char_name"] or "",
+                "k": r["k"], "prompt": r["prompt"] or "", "negative": r["negative"] or "",
+                "seed": r["seed"], "model": r["model"] or "", "profile": r["profile"] or "",
+                "loras": loras, "params": params_obj,
+                "created_at": r["created_at"] or "",
+                "metadata_source": r["metadata_source"] or "",
+                "comfy_prompt_id": r["comfy_prompt_id"] or "",
+            })
+            if len(out) >= max(1, int(limit)):
+                break
+        return out
+    finally:
+        con.close()
+
+
+def index_stats(db_path=None):
+    db_path = db_path or DEFAULT_DB_PATH
+    if not os.path.exists(db_path):
+        return {"exists": False, "db_path": db_path}
+    con = _connect(db_path)
+    try:
+        ensure_schema(con)
+        total = con.execute("SELECT COUNT(*) FROM images").fetchone()[0]
+        with_meta = con.execute(
+            "SELECT COUNT(*) FROM images WHERE prompt <> '' OR seed IS NOT NULL OR model <> ''").fetchone()[0]
+        meta = {r["key"]: r["value"] for r in con.execute("SELECT key,value FROM meta")}
+        out = {"exists": True, "db_path": db_path, "total": total, "with_meta": with_meta,
+               "last_scan": "", "duplicates": 0}
+        try:
+            out["last_scan"] = json.loads(meta.get("last_scan", '""'))
+            out["duplicates"] = json.loads(meta.get("duplicates", "0"))
+        except Exception:
+            pass
+        return out
+    finally:
+        con.close()
+
+
+def distinct_values(db_path=None):
+    db_path = db_path or DEFAULT_DB_PATH
+    out = {"projects": [], "chars": [], "models": [], "loras": []}
+    if not os.path.exists(db_path):
+        return out
+    con = _connect(db_path)
+    try:
+        ensure_schema(con)
+        out["projects"] = [r[0] for r in con.execute(
+            "SELECT DISTINCT project_name FROM images WHERE project_name<>'' ORDER BY project_name")]
+        out["chars"] = [r[0] for r in con.execute(
+            "SELECT DISTINCT char_name FROM images WHERE char_name<>'' ORDER BY char_name")]
+        out["models"] = [r[0] for r in con.execute(
+            "SELECT DISTINCT model FROM images WHERE model<>'' ORDER BY model")]
+        out["loras"] = [r[0] for r in con.execute(
+            "SELECT DISTINCT name FROM image_loras WHERE name<>'' ORDER BY name")]
+        return out
+    finally:
+        con.close()
+
+
+def get_image_row(image_id, db_path=None):
+    db_path = db_path or DEFAULT_DB_PATH
+    con = _connect(db_path)
+    try:
+        ensure_schema(con)
+        r = con.execute("SELECT * FROM images WHERE id=?", (image_id,)).fetchone()
+        return dict(r) if r else None
+    finally:
+        con.close()
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="Build/search createpicture image index")
+    ap.add_argument("--db", default=DEFAULT_DB_PATH)
+    ap.add_argument("--config", default=DEFAULT_CONFIG_PATH)
+    ap.add_argument("--rebuild", action="store_true")
+    ap.add_argument("--stats", action="store_true")
+    a = ap.parse_args()
+    if a.stats:
+        print(json.dumps(index_stats(a.db), ensure_ascii=False, indent=2))
+    else:
+        stats = rebuild_index(a.db, config_path=a.config)
+        print(json.dumps(stats, ensure_ascii=False, indent=2))

@@ -17,6 +17,7 @@
 - **自动启动 ComfyUI**：点开始时连不上会自动拉起对应端的启动脚本并等待就绪
 - **自定义出图目录**：新图从 ComfyUI 输出目录移动到你选的目录，上传成功后还可移动「已同步」
 - **统计计数器**：累计张数 / 今日张数 / 约多少张每小时（按实际生成耗时）
+- **查图 / 图库（C1）**：每张新图生成后写同名 `.json` sidecar（Prompt、Negative、Seed、模型、LoRA、参数、项目/人物），并增量写入 `图库索引.sqlite`；点「查图 / 图库」或把图片拖到按钮上，可单图反查参数、匹配当前配置并跳到人物；图库支持按 Prompt、LoRA 组合、Seed、项目、人物、模型搜索；旧图从 PNG 内嵌 `prompt` 元数据回填；索引可随时「刷新/重建索引」；旧图当前用 PNG 内嵌元数据，不强制补 sidecar
 - **出图文件名**：`项目序号_人物名_序号.png`（例：`02_长门_001.png`）；项目序号为当前项目列表顺序（从 1 开始），同一项目下每个具体人物各自递增；旧图不改名
 - **21:9 预设**：1568×672；`03-2K放大.json` 一次出 2K（实测约 96 秒）
 - **waifu2x 批量超分**：拖放即可
@@ -30,6 +31,9 @@ createpicture\
 ├─ auto_gen.py            配置 / ComfyUI HTTP API / 断点状态
 ├─ upload_icloud.py       iCloud 网页上传（Playwright，默认停用）
 ├─ postprocess.py         超分 / AI 分类 后处理窗口
+├─ image_meta.py          图片元数据解析 / sidecar 读写（PNG prompt 元数据）
+├─ image_library.py       SQLite 图库索引、去重、检索、回填
+├─ library_ui.py          查图 / 图库窗口与拖拽按钮
 ├─ 配置.example.json       配置模板（复制为 配置.json 后改）
 ├─ 项目文档.md             完整项目文档（人 + Agent 交接版）
 ├─ 使用说明.txt
@@ -39,7 +43,7 @@ createpicture\
 └─ .gitignore
 ```
 
-运行时会生成（**未入库**）：`ComfyUI\`（便携版+模型）、`waifu2x\`、`出图\`、`待上传\`、`配置.json`、`批量进度.json`、`生图统计.json`、`.chrome_icloud\`、`*.exe`。
+运行时会生成（**未入库**）：`ComfyUI\`（便携版+模型）、`waifu2x\`、`出图\`、`待上传\`、`配置.json`、`批量进度.json`、`生图统计.json`、`图库索引.sqlite`、每张新图旁边的同名 `.json` sidecar、`.chrome_icloud\`、`*.exe`。
 
 ## 快速开始
 
@@ -70,6 +74,14 @@ createpicture\
 ### 用 LoRA
 
 把 LoRA 放到 `ComfyUI\ComfyUI\models\loras\`，在 GUI 的「LoRA → 选择...」里勾选并设强度；触发词要自己写进人物提示词。LoRA 按环境分别保存（`配置.json` 的 `profiles[i].loras`）。ComfyUI 官方节点 `LoraLoader` 会被自动串在模型与 CLIP 之间。
+
+### 查图 / 图库
+
+- 主界面第二行右侧的 **`查图 / 图库`** 按钮：点击打开图库；把图片拖到按钮上直接单图反查。
+- 单图反查：优先读同名 `.json` sidecar；没有则读 PNG 内嵌 `prompt` 元数据；显示 Prompt、Negative、Seed、模型、LoRA、参数、项目/人物，并尝试匹配当前配置，可 `跳到匹配人物`、`复制 Prompt/Seed`、`打开图片`。
+- 图库搜索：Prompt 包含/完全一致、LoRA（可多个、可只写一部分、精确组合）、Seed、项目、人物、模型；SQLite 索引默认在 `图库索引.sqlite`。
+- `刷新/重建索引`：扫描当前配置相关的出图目录、E 盘出图、ComfyUI output 和待上传目录，按内容 hash 去重后重建；索引是派生缓存，可随时重建。
+- 旧图无需提前补 sidecar：直接解析 PNG 内嵌 `prompt` 元数据入库/反查；新图会在生成后写 sidecar 并增量入库。
 
 ## 模型与许可
 

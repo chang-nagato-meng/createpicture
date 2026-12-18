@@ -1,0 +1,594 @@
+# -*- coding: utf-8 -*-
+"""查图 / 图库 UI: drag an image to inspect it, or search the SQLite image index."""
+import os
+import sys
+
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+if _APP_DIR not in sys.path:
+    sys.path.insert(0, _APP_DIR)
+
+import image_meta
+import image_library
+
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
+    QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox,
+    QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem, QTabWidget,
+    QVBoxLayout, QWidget,
+)
+
+
+def _lora_text(loras):
+    parts = []
+    for l in (loras or []):
+        st = l.get("strength")
+        name = str(l.get("name") or "?")
+        if st is None:
+            parts.append(name)
+        else:
+            try:
+                parts.append("%s ×%.2f" % (name, float(st)))
+            except Exception:
+                parts.append(name)
+    return "、".join(parts) if parts else "（无）"
+
+
+def _lora_sig(loras):
+    out = []
+    for l in (loras or []):
+        try:
+            st = round(float(l.get("strength") or 0), 2)
+        except Exception:
+            st = 0.0
+        out.append((str(l.get("name") or "").casefold(), st))
+    return sorted(out)
+
+
+class ImageDropButton(QPushButton):
+    """A toolbar button which also accepts an image file dropped on it."""
+    fileDropped = Signal(str)
+
+    def __init__(self, text, parent=None):
+        super().__init__(text, parent)
+        self.setAcceptDrops(True)
+
+    @staticmethod
+    def _image_from_mime(mime):
+        if not mime.hasUrls():
+            return None
+        for url in mime.urls():
+            if url.isLocalFile():
+                p = url.toLocalFile()
+                if p.lower().endswith(image_meta.IMAGE_EXTS):
+                    return p
+        return None
+
+    def dragEnterEvent(self, event):
+        if self._image_from_mime(event.mimeData()):
+            event.acceptProposedAction()
+            self.setDown(True)
+        else:
+            super().dragEnterEvent(event)
+
+    def dragLeaveEvent(self, event):
+        self.setDown(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        self.setDown(False)
+        p = self._image_from_mime(event.mimeData())
+        if p:
+            event.acceptProposedAction()
+            self.fileDropped.emit(p)
+        else:
+            super().dropEvent(event)
+
+
+class ImageLookupDialog(QDialog):
+    def __init__(self, win, db_path, initial_image=None):
+        super().__init__(win)
+        self.win = win
+        self.db_path = db_path
+        self.current_meta = None
+        self.current_path = ""
+        self.matches = []
+        self.current_loras = []
+        self.recorded_loras = []
+        self.lora_match = False
+        self.results = []
+
+        self.setWindowTitle("查图 / 图库")
+        self.resize(1120, 800)
+        self.setAcceptDrops(True)
+        self._build_ui()
+        self._reload_index_and_filters()
+        if initial_image:
+            self.inspect_path(initial_image)
+            self.tabs.setCurrentIndex(0)
+        else:
+            self.tabs.setCurrentIndex(1)
+            self.run_search()
+
+    # ---------------- UI ----------------
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        root.addWidget(self.tabs)
+        self.tabs.addTab(self._build_single_tab(), "单图反查")
+        self.tabs.addTab(self._build_search_tab(), "图库搜索")
+        self.setStyleSheet("""
+            QTabWidget::pane { border: 1px solid #d8d8d8; }
+            QPushButton { padding: 4px 10px; }
+            QLabel#hint { color: #555; }
+            QLabel#idxinfo { color: #666; }
+            QLabel#mstatus { color: #1a7f37; }
+        """)
+
+    def _build_single_tab(self):
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        hint = QLabel("把图片拖到本窗口（或直接拖到主界面的「查图/图库」按钮上），也可以点下面选图。\n"
+                      "优先读同名 sidecar JSON；没有 sidecar 就读 PNG 里 ComfyUI 内嵌的 prompt 元数据。")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        row = QHBoxLayout()
+        self.btn_pick = QPushButton("选择图片...")
+        self.btn_pick.clicked.connect(self.pick_image)
+        row.addWidget(self.btn_pick)
+        self.lbl_path = QLabel("未选择图片")
+        self.lbl_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        row.addWidget(self.lbl_path, 1)
+        lay.addLayout(row)
+
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+        self.details.setPlaceholderText("选一张图后，这里显示 Prompt、Negative、Seed、模型、LoRA、参数……")
+        self.details.setAcceptDrops(False)
+        lay.addWidget(self.details, 1)
+
+        row2 = QHBoxLayout()
+        self.btn_jump = QPushButton("跳到匹配人物")
+        self.btn_jump.setEnabled(False)
+        self.btn_jump.clicked.connect(self.jump_current)
+        row2.addWidget(self.btn_jump)
+        self.btn_copy_prompt = QPushButton("复制 Prompt")
+        self.btn_copy_prompt.setEnabled(False)
+        self.btn_copy_prompt.clicked.connect(self.copy_prompt)
+        row2.addWidget(self.btn_copy_prompt)
+        self.btn_copy_seed = QPushButton("复制 Seed")
+        self.btn_copy_seed.setEnabled(False)
+        self.btn_copy_seed.clicked.connect(self.copy_seed)
+        row2.addWidget(self.btn_copy_seed)
+        self.btn_open_image = QPushButton("打开图片")
+        self.btn_open_image.setEnabled(False)
+        self.btn_open_image.clicked.connect(self.open_current_image)
+        row2.addWidget(self.btn_open_image)
+        self.lbl_single_status = QLabel("")
+        self.lbl_single_status.setObjectName("mstatus")
+        row2.addWidget(self.lbl_single_status)
+        row2.addStretch(1)
+        lay.addLayout(row2)
+        return tab
+
+    def _build_search_tab(self):
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("Prompt 包含："))
+        self.ed_prompt = QLineEdit()
+        self.ed_prompt.setPlaceholderText("输入提示词里的关键词，空格/换行不敏感")
+        self.ed_prompt.returnPressed.connect(self.run_search)
+        self.ed_prompt.setAcceptDrops(False)
+        r1.addWidget(self.ed_prompt, 1)
+        self.chk_exact_prompt = QCheckBox("Prompt 完全一致")
+        r1.addWidget(self.chk_exact_prompt)
+        lay.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        r2.addWidget(QLabel("LoRA："))
+        self.ed_lora = QLineEdit()
+        self.ed_lora.setPlaceholderText("多个用逗号分隔，可只写名称的一部分；例：blue_archive-ixl-style, boundFrame")
+        self.ed_lora.setToolTip("按 LoRA 名称匹配（包含即可）；勾选右侧“精确组合”时，图里不能有额外 LoRA（名称可只写一部分，不比较权重）")
+        self.ed_lora.returnPressed.connect(self.run_search)
+        self.ed_lora.setAcceptDrops(False)
+        r2.addWidget(self.ed_lora, 1)
+        self.chk_exact_lora = QCheckBox("LoRA 组合精确一致")
+        r2.addWidget(self.chk_exact_lora)
+        lay.addLayout(r2)
+
+        r3 = QHBoxLayout()
+        r3.addWidget(QLabel("Seed："))
+        self.ed_seed = QLineEdit()
+        self.ed_seed.setFixedWidth(130)
+        self.ed_seed.returnPressed.connect(self.run_search)
+        self.ed_seed.setAcceptDrops(False)
+        r3.addWidget(self.ed_seed)
+        r3.addSpacing(12)
+        r3.addWidget(QLabel("项目："))
+        self.cmb_project = QComboBox()
+        self.cmb_project.setEditable(True)
+        self.cmb_project.setMinimumWidth(150)
+        r3.addWidget(self.cmb_project)
+        r3.addWidget(QLabel("人物："))
+        self.cmb_char = QComboBox()
+        self.cmb_char.setEditable(True)
+        self.cmb_char.setMinimumWidth(110)
+        r3.addWidget(self.cmb_char)
+        r3.addWidget(QLabel("模型："))
+        self.cmb_model = QComboBox()
+        self.cmb_model.setEditable(True)
+        self.cmb_model.setMinimumWidth(180)
+        r3.addWidget(self.cmb_model)
+        r3.addStretch(1)
+        lay.addLayout(r3)
+
+        r4 = QHBoxLayout()
+        btn_search = QPushButton("搜索")
+        btn_search.clicked.connect(self.run_search)
+        r4.addWidget(btn_search)
+        btn_clear = QPushButton("清空条件")
+        btn_clear.clicked.connect(self.clear_search)
+        r4.addWidget(btn_clear)
+        self.btn_refresh = QPushButton("刷新/重建索引")
+        self.btn_refresh.setToolTip("扫描当前配置相关的图片目录，按内容去重后重建 SQLite 索引")
+        self.btn_refresh.clicked.connect(self.refresh_index)
+        r4.addWidget(self.btn_refresh)
+        self.lbl_index = QLabel("索引加载中...")
+        self.lbl_index.setObjectName("idxinfo")
+        r4.addWidget(self.lbl_index)
+        r4.addStretch(1)
+        lay.addLayout(r4)
+
+        self.lbl_results = QLabel("")
+        lay.addWidget(self.lbl_results)
+
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["图片", "项目 / 人物", "Seed", "LoRA", "模型", "Prompt（摘要）"])
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        self.table.setAcceptDrops(False)
+        self.table.doubleClicked.connect(self._view_selected)
+        lay.addWidget(self.table, 1)
+
+        r5 = QHBoxLayout()
+        btn_view = QPushButton("查看详情")
+        btn_view.clicked.connect(self._view_selected)
+        r5.addWidget(btn_view)
+        btn_jump_sel = QPushButton("跳到人物")
+        btn_jump_sel.clicked.connect(self._jump_selected)
+        r5.addWidget(btn_jump_sel)
+        btn_open_sel = QPushButton("打开图片")
+        btn_open_sel.clicked.connect(self._open_selected)
+        r5.addWidget(btn_open_sel)
+        r5.addStretch(1)
+        lay.addLayout(r5)
+        return tab
+
+    # ---------------- index / search ----------------
+    def _cfg(self):
+        try:
+            return self.win.collect_config()
+        except Exception:
+            return getattr(self.win, "cfg", {})
+
+    def _set_index_label(self):
+        st = image_library.index_stats(self.db_path)
+        if not st.get("exists"):
+            self.lbl_index.setText("索引尚未建立")
+            return
+        extra = ""
+        if st.get("last_scan"):
+            extra = " · 上次扫描 " + str(st["last_scan"])
+        self.lbl_index.setText("图库 %d 张（有参数 %d 张）%s" % (
+            st.get("total", 0), st.get("with_meta", 0), extra))
+
+    def _fill_filters(self):
+        vals = image_library.distinct_values(self.db_path)
+        for combo, key in ((self.cmb_project, "projects"), (self.cmb_char, "chars"), (self.cmb_model, "models")):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("任意")
+            for v in vals.get(key, []):
+                combo.addItem(str(v))
+            combo.setCurrentIndex(0)
+            combo.blockSignals(False)
+
+    def _reload_index_and_filters(self):
+        if not os.path.exists(self.db_path):
+            self.refresh_index()
+        else:
+            self._set_index_label()
+            self._fill_filters()
+
+    def refresh_index(self):
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        self.btn_refresh.setEnabled(False)
+        try:
+            cfg = self._cfg()
+            roots = image_library.default_roots(cfg)
+            stats = image_library.rebuild_index(self.db_path, roots=roots,
+                                                config_path=image_library.DEFAULT_CONFIG_PATH)
+        except Exception as e:
+            self.btn_refresh.setEnabled(True)
+            QMessageBox.warning(self, "索引失败", "重建索引失败：\n%s" % e)
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.btn_refresh.setEnabled(True)
+        self._reload_index_and_filters()
+        self.run_search()
+        self.lbl_results.setText("索引完成：扫描 %d 个文件，去重后 %d 张，重复 %d 个，用时 %.1fs" % (
+            stats.get("total_files", 0), stats.get("unique_images", 0),
+            stats.get("duplicates", 0), stats.get("elapsed", 0)))
+
+    def _combo_value(self, combo):
+        t = combo.currentText().strip()
+        return "" if t in ("", "任意") else t
+
+    def run_search(self):
+        seed_text = self.ed_seed.text().strip()
+        if seed_text and not seed_text.isdigit():
+            QMessageBox.information(self, "Seed", "Seed 需要填数字，或者留空。")
+            return
+        try:
+            results = image_library.search_images(
+                db_path=self.db_path,
+                prompt=self.ed_prompt.text(),
+                exact_prompt=self.chk_exact_prompt.isChecked(),
+                lora_text=self.ed_lora.text(),
+                exact_loras=self.chk_exact_lora.isChecked(),
+                seed=seed_text,
+                project=self._combo_value(self.cmb_project),
+                character=self._combo_value(self.cmb_char),
+                model=self._combo_value(self.cmb_model),
+                limit=500,
+            )
+        except Exception as e:
+            QMessageBox.warning(self, "搜索失败", str(e))
+            return
+        self.results = results
+        self.table.setRowCount(len(results))
+        for row, r in enumerate(results):
+            project_char = []
+            if r.get("project_name"):
+                pno = r.get("project_index")
+                project_char.append(("[%02d] " % pno if pno else "") + r["project_name"])
+            if r.get("char_name"):
+                project_char.append(r["char_name"])
+            pc = " / ".join(project_char) if project_char else "—"
+            loras = _lora_text(r.get("loras"))
+            prompt = " ".join((r.get("prompt") or "").split())
+            if len(prompt) > 140:
+                prompt = prompt[:140] + "…"
+            vals = [r.get("filename", ""), pc, str(r.get("seed") if r.get("seed") is not None else "—"),
+                    loras, r.get("model", ""), prompt]
+            for col, val in enumerate(vals):
+                item = QTableWidgetItem(str(val))
+                if col == 0:
+                    item.setData(Qt.UserRole, r.get("path", ""))
+                    item.setToolTip(r.get("path", ""))
+                else:
+                    item.setToolTip(str(val))
+                self.table.setItem(row, col, item)
+        self.lbl_results.setText("找到 %d 张（索引图库 %d 张；最多显示 500 张）" % (
+            len(results), image_library.index_stats(self.db_path).get("total", 0)))
+
+    def clear_search(self):
+        self.ed_prompt.clear()
+        self.ed_lora.clear()
+        self.ed_seed.clear()
+        self.chk_exact_prompt.setChecked(False)
+        self.chk_exact_lora.setChecked(False)
+        for combo in (self.cmb_project, self.cmb_char, self.cmb_model):
+            combo.setCurrentIndex(0)
+        self.run_search()
+
+    # ---------------- single image ----------------
+    def pick_image(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择图片", "", "图片 (*.png *.jpg *.jpeg *.webp);;所有文件 (*.*)")
+        if path:
+            self.inspect_path(path)
+            self.tabs.setCurrentIndex(0)
+
+    def inspect_path(self, path):
+        self.current_path = path
+        self.lbl_path.setText(path)
+        self.lbl_single_status.setText("")
+        try:
+            cfg = self._cfg()
+            meta = image_meta.read_image_meta(path, cfg.get("projects") or [])
+        except Exception as e:
+            meta = image_meta._empty_meta(path)
+            self.lbl_single_status.setText("读取失败：%s" % e)
+        self.current_meta = meta
+        self.matches = []
+        self.current_loras = []
+        self.recorded_loras = list(meta.get("loras") or [])
+        self.lora_match = False
+        if meta.get("_source") != "none":
+            try:
+                self.matches, self.current_loras, self.lora_match = self._compute_matches(meta, cfg)
+            except Exception:
+                pass
+        self.details.setPlainText(self._format_details(meta, path))
+        has = meta.get("_source") != "none"
+        self.btn_jump.setEnabled(bool(self.matches))
+        self.btn_copy_prompt.setEnabled(has)
+        self.btn_copy_seed.setEnabled(has and meta.get("seed") is not None)
+        self.btn_open_image.setEnabled(bool(path and os.path.exists(path)))
+        return bool(has)
+
+    def _compute_matches(self, meta, cfg):
+        pnorm = image_meta.normalize_text(meta.get("prompt") or "")
+        matches = []
+        if pnorm:
+            for pi, proj in enumerate(cfg.get("projects") or []):
+                for ci, ch in enumerate(proj.get("characters") or []):
+                    if image_meta.normalize_text(ch.get("prompt") or "") == pnorm:
+                        matches.append({
+                            "project_index": pi,
+                            "project_name": proj.get("name") or "",
+                            "char_index": ci,
+                            "char_name": ch.get("name") or ("人物%d" % (ci + 1)),
+                        })
+        current_loras = []
+        try:
+            prof = (cfg.get("profiles") or [])[int(cfg.get("profile", 0))]
+            current_loras = list(prof.get("loras") or [])
+        except Exception:
+            pass
+        lora_match = (_lora_sig(self.recorded_loras) == _lora_sig(current_loras))
+        return matches, current_loras, lora_match
+
+    def _format_details(self, meta, path):
+        src = {"sidecar": "同名 sidecar JSON", "png": "PNG 内嵌 prompt 元数据（ComfyUI）",
+               "none": "无参数记录"}.get(meta.get("_source"), str(meta.get("_source")))
+        lines = ["图片：" + (meta.get("image") or os.path.basename(path)),
+                 "路径：" + path,
+                 "参数来源：" + src]
+        if meta.get("_source") == "none":
+            lines += ["", "这张图没有 sidecar，PNG 里也没有可解析的 prompt 元数据；",
+                      "无法反查 Prompt / Seed / 模型 / LoRA。仍然可以打开图片。"]
+            return "\n".join(lines)
+        if meta.get("created_at"):
+            lines.append("生成时间：" + str(meta.get("created_at")))
+        labels = image_meta.project_char_labels(meta)
+        lines.append("项目/人物（元数据或文件名）：" + (labels or "未记录（旧图，可按当前配置匹配）"))
+        if self.matches:
+            match_txt = "；".join(
+                "项目 [%02d] %s / 人物 %s" % (m["project_index"] + 1, m["project_name"], m["char_name"])
+                for m in self.matches[:4])
+            if len(self.matches) > 4:
+                match_txt += " 等 %d 个" % len(self.matches)
+            lines.append("当前配置匹配：" + match_txt)
+            lines.append("当前 LoRA 组合：" + ("与图里记录一致" if self.lora_match else "不一致"))
+        else:
+            lines.append("当前配置匹配：没有完全一致的提示词（可能已改过，或是旧项目）")
+        lines.append("")
+        lines.append("Seed：" + (str(meta.get("seed")) if meta.get("seed") is not None else "—"))
+        lines.append("模型：" + (meta.get("model") or "—"))
+        if meta.get("profile"):
+            lines.append("环境：" + str(meta.get("profile")))
+        lines.append("LoRA：" + _lora_text(self.recorded_loras))
+        if self.current_loras or self.recorded_loras:
+            lines.append("当前 LoRA：" + _lora_text(self.current_loras))
+        p = meta.get("params") or {}
+        w = p.get("width"); h = p.get("height")
+
+        def _fmt(v):
+            if v is None:
+                return "—"
+            if isinstance(v, float) and v.is_integer():
+                return str(int(v))
+            return str(v)
+        lines.append("参数：%s×%s · %s 步 · CFG %s · %s · %s · denoise %s" % (
+            _fmt(w), _fmt(h), _fmt(p.get("steps")), _fmt(p.get("cfg")),
+            p.get("sampler_name") or "—", p.get("scheduler") or "—", _fmt(p.get("denoise"))))
+        if meta.get("comfy_prompt_id"):
+            lines.append("ComfyUI prompt_id：" + str(meta.get("comfy_prompt_id")))
+        lines += ["", "Prompt:", str(meta.get("prompt") or ""), "", "Negative:", str(meta.get("negative") or "")]
+        return "\n".join(lines)
+
+    def copy_prompt(self):
+        if not self.current_meta:
+            return
+        QApplication.clipboard().setText(str(self.current_meta.get("prompt") or ""))
+        self.lbl_single_status.setText("已复制 Prompt")
+
+    def copy_seed(self):
+        if not self.current_meta or self.current_meta.get("seed") is None:
+            return
+        QApplication.clipboard().setText(str(self.current_meta.get("seed")))
+        self.lbl_single_status.setText("已复制 Seed")
+
+    def open_current_image(self):
+        if self.current_path and os.path.exists(self.current_path):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.current_path))
+
+    def jump_current(self):
+        if not self.matches:
+            QMessageBox.information(self, "没有匹配", "当前配置里没有完全一致的提示词（可能已改过）；仍可复制 Prompt/Seed。")
+            return
+        chosen = self.matches[0]
+        if len(self.matches) > 1:
+            labels = ["[%02d] %s / %s" % (m["project_index"] + 1, m["project_name"], m["char_name"])
+                      for m in self.matches]
+            label, ok = QInputDialog.getItem(self, "选择匹配", "这条提示词匹配到多个人物：", labels, 0, False)
+            if not ok:
+                return
+            chosen = self.matches[labels.index(label)]
+        ok = False
+        try:
+            ok = self.win.jump_to_character(chosen["project_index"], chosen["char_index"])
+        except Exception as e:
+            QMessageBox.warning(self, "跳转失败", str(e))
+            return
+        if ok:
+            self.accept()
+
+    # ---------------- search result actions ----------------
+    def _selected_path(self):
+        row = self.table.currentRow()
+        if row < 0 or row >= len(self.results):
+            return None
+        return self.results[row].get("path")
+
+    def _view_selected(self):
+        p = self._selected_path()
+        if p:
+            self.inspect_path(p)
+            self.tabs.setCurrentIndex(0)
+
+    def _jump_selected(self):
+        p = self._selected_path()
+        if not p:
+            return
+        self.inspect_path(p)
+        self.jump_current()
+
+    def _open_selected(self):
+        p = self._selected_path()
+        if p:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(p))
+
+    # ---------------- drag/drop ----------------
+    @staticmethod
+    def _image_from_mime(mime):
+        if not mime.hasUrls():
+            return None
+        for url in mime.urls():
+            if url.isLocalFile():
+                p = url.toLocalFile()
+                if p.lower().endswith(image_meta.IMAGE_EXTS):
+                    return p
+        return None
+
+    def dragEnterEvent(self, event):
+        if self._image_from_mime(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        p = self._image_from_mime(event.mimeData())
+        if p:
+            event.acceptProposedAction()
+            self.inspect_path(p)
+            self.tabs.setCurrentIndex(0)
+        else:
+            super().dropEvent(event)

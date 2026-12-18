@@ -37,6 +37,10 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 import auto_gen
+import image_library
+import image_meta
+from image_library import DEFAULT_DB_PATH as IMAGE_DB_PATH
+from library_ui import ImageDropButton, ImageLookupDialog
 from postprocess import PostProcessWindow
 
 auto_gen.BASE = APP_DIR
@@ -821,6 +825,18 @@ class GenerateWorker(QThread):
             new_files.extend(final_paths)
             final_names = [os.path.basename(p) for p in final_paths]
 
+            # 元数据 sidecar + 图库索引（写入失败不影响出图）
+            for pth in final_paths:
+                try:
+                    meta = image_meta.build_run_meta(cfg, j, seed, pid, pth)
+                    image_meta.write_sidecar(pth, meta)
+                    try:
+                        image_library.upsert_generated(pth, IMAGE_DB_PATH)
+                    except Exception as e:
+                        self.sig_log.emit("[索引] %s" % e)
+                except Exception as e:
+                    self.sig_log.emit("[元数据] %s" % e)
+
             if final_names:
                 done[key] = {"file": final_names[0], "time": time.strftime("%Y-%m-%d %H:%M:%S")}
                 try:
@@ -983,6 +999,11 @@ class MainWindow(QMainWindow):
         self.model_combo.currentIndexChanged.connect(self.on_model_changed)
         top2.addWidget(self.model_combo)
         top2.addStretch(1)
+        self.btn_lookup = ImageDropButton("查图 / 图库")
+        self.btn_lookup.setToolTip("点击打开图库搜索；也可以把图片直接拖到这个按钮上反查参数")
+        self.btn_lookup.clicked.connect(lambda: self.open_library())
+        self.btn_lookup.fileDropped.connect(self.open_library)
+        top2.addWidget(self.btn_lookup)
         root.addLayout(top2)
 
         top3 = QHBoxLayout()
@@ -1494,6 +1515,43 @@ class MainWindow(QMainWindow):
         moved = self._remap_progress_for_reorder(self.projects[self.pidx]["name"], mapping)
         self.append_log("人物顺序已调整：位置 %d → %d%s" % (
             src + 1, insert_index + 1, "，同步断点 %d 条" % moved if moved else ""))
+
+    def open_library(self, image_path=None):
+        if isinstance(image_path, bool):
+            image_path = None
+        try:
+            dlg = ImageLookupDialog(self, IMAGE_DB_PATH,
+                                    initial_image=image_path if isinstance(image_path, str) else None)
+            dlg.exec()
+        except Exception as e:
+            QMessageBox.warning(self, "查图", "打开查图窗口失败：\n%s" % e)
+
+    def jump_to_character(self, project_index, char_index):
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(self, "提示", "生成中不能跳转人物，请先停止。")
+            return False
+        try:
+            project_index = int(project_index)
+            char_index = int(char_index)
+        except Exception:
+            return False
+        if not (0 <= project_index < len(self.projects)):
+            return False
+        self.save_ui()
+        self.pidx = project_index
+        self.cfg["project"] = project_index
+        self.combo.blockSignals(True)
+        self.combo.setCurrentIndex(project_index)
+        self.combo.blockSignals(False)
+        self.chars = self.projects[project_index]["characters"]
+        self.load_char()
+        self.save_config()
+        if 0 <= char_index < len(self.cards):
+            card = self.cards[char_index]
+            QTimer.singleShot(100, lambda c=card: self.scroll.ensureWidgetVisible(c, 60, 60))
+        self.append_log("已跳转到项目 [%02d] %s / 人物 %d" % (
+            project_index + 1, self.projects[project_index]["name"], char_index + 1))
+        return True
 
     # ---------------- 运行 ----------------
     def append_log(self, text):
