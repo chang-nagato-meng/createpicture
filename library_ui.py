@@ -11,7 +11,7 @@ if _APP_DIR not in sys.path:
 import image_meta
 import image_library
 
-from PySide6.QtCore import Qt, QUrl, Signal, QTimer
+from PySide6.QtCore import Qt, QUrl, Signal, QTimer, QFile
 from PySide6.QtGui import QDesktopServices, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
@@ -499,6 +499,10 @@ class ImageLookupDialog(QDialog):
         self.btn_refresh.setToolTip("扫描当前配置相关的图片目录，按内容去重后重建 SQLite 索引")
         self.btn_refresh.clicked.connect(self.refresh_index)
         r4.addWidget(self.btn_refresh)
+        self.btn_orphans = QPushButton("清理孤立JSON")
+        self.btn_orphans.setToolTip("图片已删除、但 sidecar JSON 还在的孤立文件；找到后确认并移到回收站（不删图片）")
+        self.btn_orphans.clicked.connect(self.clean_orphans)
+        r4.addWidget(self.btn_orphans)
         r4.addWidget(QLabel("排序："))
         self.cmb_sort = QComboBox()
         self.cmb_sort.addItem("时间：最新在前", "mtime_desc")
@@ -659,6 +663,7 @@ class ImageLookupDialog(QDialog):
         if not os.path.exists(self.db_path):
             self.refresh_index()
         else:
+            image_library.prune_missing(self.db_path)
             self._set_index_label()
             self._fill_filters()
 
@@ -720,8 +725,44 @@ class ImageLookupDialog(QDialog):
         t = combo.currentText().strip()
         return "" if t in ("", "任意") else t
 
+    def clean_orphans(self):
+        try:
+            roots = image_library.default_roots(self._cfg())
+            orphans = image_library.orphan_sidecars(roots)
+        except Exception as e:
+            QMessageBox.warning(self, "孤立 JSON", "扫描失败：\n%s" % e)
+            return
+        if not orphans:
+            QMessageBox.information(self, "孤立 JSON", "没有发现“图片已不存在”的 sidecar JSON。")
+            return
+        ret = QMessageBox.question(
+            self, "清理孤立 JSON",
+            "发现 %d 个图片已不存在的 sidecar JSON。\n\n"
+            "它们不会被图库检索；移到回收站后，如果误删可从回收站恢复。\n"
+            "只移动 JSON，不动图片。\n\n确定清理？" % len(orphans))
+        if ret != QMessageBox.Yes:
+            return
+        ok = fail = 0
+        for p in orphans:
+            try:
+                if QFile.moveToTrash(p):
+                    ok += 1
+                else:
+                    fail += 1
+            except Exception:
+                fail += 1
+        QMessageBox.information(self, "孤立 JSON", "已移动 %d 个到回收站，失败 %d 个。" % (ok, fail))
+        self._reload_index_and_filters()
+
     def run_search(self):
         self._update_search_actions()
+        try:
+            pruned = image_library.prune_missing(self.db_path)
+            if pruned:
+                self._set_index_label()
+                self.refresh_filters()
+        except Exception:
+            pass
         seed_text = self.ed_seed.text().strip()
         if seed_text and not seed_text.isdigit():
             QMessageBox.information(self, "Seed", "Seed 需要填数字，或者留空。")

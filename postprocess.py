@@ -160,6 +160,10 @@ class UpscaleWorker(QThread):
                     try:
                         if not QFile.moveToTrash(src):
                             self.sig_log.emit("[警告] 原图未能移到回收站：%s" % name)
+                        else:
+                            sp = image_meta.sidecar_path(src)
+                            if os.path.exists(sp) and not QFile.moveToTrash(sp):
+                                self.sig_log.emit("[警告] 原图 sidecar 未能移到回收站：%s" % os.path.basename(sp))
                     except Exception as e:
                         self.sig_log.emit("[警告] 原图删除失败：%s (%s)" % (name, e))
                 self.sig_log.emit("[%d/%d] 完成 %.1fs -> %s" % (

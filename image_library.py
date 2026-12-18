@@ -518,6 +518,8 @@ def search_images(db_path=None, prompt="", exact_prompt=False, lora_text="", exa
                     up_map[key] = ur["path"]
         out = []
         for r in rows:
+            if not os.path.exists(r["path"]):
+                continue
             loras = lmap.get(r["id"], [])
             if exact_loras and lora_names:
                 if not _lora_set_matches([l.get("name") for l in loras], lora_names, True):
@@ -555,6 +557,68 @@ def search_images(db_path=None, prompt="", exact_prompt=False, lora_text="", exa
         return out
     finally:
         con.close()
+
+
+def prune_missing(db_path=None):
+    """Drop index rows whose image file no longer exists. Returns removed row count."""
+    db_path = db_path or DEFAULT_DB_PATH
+    if not os.path.exists(db_path):
+        return 0
+    con = _connect(db_path)
+    try:
+        ensure_schema(con)
+        rows = con.execute("SELECT id, path FROM images").fetchall()
+        missing = [r["id"] for r in rows if not os.path.exists(r["path"])]
+        if not missing:
+            return 0
+        marks = ",".join("?" for _ in missing)
+        con.execute("DELETE FROM image_loras WHERE image_id IN (%s)" % marks, missing)
+        con.execute("DELETE FROM images WHERE id IN (%s)" % marks, missing)
+        con.commit()
+        return len(missing)
+    except Exception:
+        try:
+            con.rollback()
+        except Exception:
+            pass
+        return 0
+    finally:
+        con.close()
+
+
+def orphan_sidecars(roots=None, config_path=None):
+    """Return sidecar-looking JSON files whose matching image file is gone.
+
+    A lone JSON is never indexed; this is only for the optional cleanup button.
+    """
+    if roots is None:
+        roots = default_roots(load_config(config_path))
+    out = []
+    seen = set()
+    sidecar_keys = ("schema", "prompt", "project", "character", "image", "derived_from", "upscale")
+    for root in roots or []:
+        if not root or not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            for fn in filenames:
+                if not fn.lower().endswith(".json"):
+                    continue
+                p = os.path.abspath(os.path.join(dirpath, fn))
+                key = os.path.normcase(p)
+                if key in seen:
+                    continue
+                seen.add(key)
+                stem = fn[:-5]
+                if any(os.path.exists(os.path.join(dirpath, stem + ext)) for ext in image_meta.IMAGE_EXTS):
+                    continue
+                try:
+                    with io.open(p, encoding="utf-8-sig") as f:
+                        obj = json.load(f)
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and any(k in obj for k in sidecar_keys):
+                    out.append(p)
+    return out
 
 
 def preferred_image_paths(paths, db_path=None):
