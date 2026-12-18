@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-批量生图 + 自动上传 iCloud 网页版
+批量生图（命令行版）
 ================================
 
 用法：
@@ -9,13 +9,11 @@
   3. 双击「双击-批量生图.bat」
 
 命令行的特殊开关：
-  python auto_gen.py --test      快速自测（每组只出1张、512x512、8步，不写进度、不上传）
-  python auto_gen.py --no-upload 正常生成，但跳过上传
+  python auto_gen.py --test      快速自测（每组只出1张、512x512、8步，不写进度）
 
 说明：
   - 进度记录在「批量进度.json」，中断后重跑会自动跳过已完成的图
-  - 生成完的图都在 ComfyUI\\ComfyUI\\output；上传时只传本次新生成的
-  - iCloud 上传用的是你已登录过网页版的 Edge 配置（首次需手动登录一次）
+  - 生成完的图都在 ComfyUI\\ComfyUI\\output
 """
 
 import json
@@ -42,16 +40,6 @@ def resolve_output_dir(cfg):
     return d
 
 
-def resolve_synced_dir(cfg):
-    d = cfg.get("synced_dir") or ""
-    if not d:
-        return ""
-    if not os.path.isabs(d):
-        d = os.path.join(BASE, d)
-    return d
-
-
-# ------------------------------ 基础 ------------------------------
 
 def load_config():
     with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
@@ -68,16 +56,8 @@ def load_config():
     cfg.setdefault("negative", "")
     cfg.setdefault("resume", True)
     cfg.setdefault("output_dir", "ComfyUI/ComfyUI/output")
-    cfg.setdefault("synced_dir", "")
     cfg.setdefault("loras", [])   # [{"name": "...safetensors", "strength": 0.8}, ...]
     cfg.setdefault("characters", [])
-    cfg.setdefault("upload", {})
-    cfg["upload"].setdefault("enabled", True)
-    cfg["upload"].setdefault("photos_url", "https://www.icloud.com/photos/")
-    cfg["upload"].setdefault("browser", "chrome")
-    cfg["upload"].setdefault("profile_dir", os.path.join(BASE, ".chrome_icloud"))
-    cfg["upload"].setdefault("fallback_dir", os.path.join(BASE, "待上传"))
-    cfg["upload"].setdefault("wait_seconds", 0)  # 0 = 按文件大小自动估算
     return cfg
 
 
@@ -182,35 +162,9 @@ def safe_name(s):
     return re.sub(r'[\\/:*?"<>|\s]+', "_", s).strip("_") or "char"
 
 
-# ------------------------------ 上传 iCloud ------------------------------
-
-def copy_fallback(files, cfg):
-    dst_dir = cfg["upload"]["fallback_dir"]
-    os.makedirs(dst_dir, exist_ok=True)
-    for f in files:
-        try:
-            name = os.path.basename(f)
-            dst = os.path.join(dst_dir, name)
-            base, ext = os.path.splitext(name)
-            i = 1
-            while os.path.exists(dst):
-                dst = os.path.join(dst_dir, "%s_%d%s" % (base, i, ext))
-                i += 1
-            shutil.copy2(f, dst)
-        except Exception as e:
-            print("  复制失败：", e)
-    print("  已把本次图片复制到：", dst_dir)
-    return dst_dir
-
-
-def upload_to_icloud(files, cfg):
-    from upload_icloud import upload_files
-    return upload_files(files, cfg["upload"])
-
 
 def main():
     quick = "--test" in sys.argv
-    no_upload = "--no-upload" in sys.argv
 
     cfg = load_config()
     global OUTPUT_DIR
@@ -218,7 +172,6 @@ def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     if quick:
         cfg.update({"width": 512, "height": 512, "steps": 8})
-        cfg["upload"]["enabled"] = False
 
     server = cfg["server"].rstrip("/")
     try:
@@ -306,25 +259,6 @@ def main():
 
     print("\n生成结束，合计 %.1f 分钟，本次新生成 %d 张" % (
         (time.time() - t_start) / 60, len(new_files)))
-
-    if cfg["upload"]["enabled"] and not no_upload and not quick:
-        ok = upload_to_icloud(new_files, cfg)
-        if not ok:
-            print("提示：上传没有完全成功，图片已保存在 output 或「待上传」文件夹。")
-        else:
-            synced = resolve_synced_dir(cfg)
-            if synced and new_files:
-                os.makedirs(synced, exist_ok=True)
-                moved = 0
-                for f in new_files:
-                    try:
-                        shutil.move(f, os.path.join(synced, os.path.basename(f)))
-                        moved += 1
-                    except Exception as e:
-                        print("  移动失败：%s" % e)
-                print("已把 %d 张上传完成的图移到：%s" % (moved, synced))
-    else:
-        print("（已跳过上传）")
 
     return 0
 

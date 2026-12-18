@@ -13,9 +13,9 @@ if _APP_DIR not in sys.path:
 
 import image_meta
 
-DEFAULT_DB_PATH = r"C:\Users\17797\Desktop\createpicture\图库索引.sqlite"
-DEFAULT_CONFIG_PATH = r"C:\Users\17797\Desktop\createpicture\配置.json"
-DEFAULT_ALIAS_PATH = r"C:\Users\17797\Desktop\createpicture\项目别名.json"
+DEFAULT_DB_PATH = os.path.join(_APP_DIR, "图库索引.sqlite")
+DEFAULT_CONFIG_PATH = os.path.join(_APP_DIR, "配置.json")
+DEFAULT_ALIAS_PATH = os.path.join(_APP_DIR, "项目别名.json")
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS images (
@@ -124,14 +124,16 @@ def default_roots(cfg=None):
         _add_root(dirs, prof.get("output_dir"), parent=True)
         _add_root(dirs, prof.get("synced_dir"), parent=True)
         _add_root(dirs, prof.get("comfy_output"))
-    # Known orphan/fallback folders on this local setup.
-    for extra in (
-        r"C:\Users\17797\Desktop\createpicture\ComfyUI\ComfyUI\output",
-        r"E:\createpicture\ComfyUI\ComfyUI\output",
-        r"C:\Users\17797\Desktop\createpicture\待上传",
-        r"E:\createpicture\待上传",
-    ):
-        _add_root(dirs, extra)
+    # Generic fallbacks derived from the app location (no personal absolute paths).
+    _add_root(dirs, os.path.join(_APP_DIR, "ComfyUI", "ComfyUI", "output"))
+    _add_root(dirs, os.path.join(_APP_DIR, "待上传"))
+    _add_root(dirs, os.path.join(os.path.dirname(_APP_DIR), "待上传"))
+    for d in list(dirs):
+        _add_root(dirs, os.path.join(os.path.dirname(d), "待上传"))
+        _add_root(dirs, os.path.join(os.path.dirname(os.path.dirname(d)), "待上传"))
+        _add_root(dirs, os.path.join(d, "待上传"))
+        _add_root(dirs, os.path.join(os.path.dirname(d), "ComfyUI", "ComfyUI", "output"))
+        _add_root(dirs, os.path.join(d, "ComfyUI", "ComfyUI", "output"))
     # de-dupe and drop nested duplicates
     clean = []
     for d in sorted(set(dirs), key=lambda x: len(x)):

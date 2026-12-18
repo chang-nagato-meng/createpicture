@@ -31,22 +31,14 @@ CATS = ["通过", "疑似", "无法判断", "未分类"]
 
 
 def pose_tool_paths(app_dir):
-    """返回 (pose_screen.py, python.exe, 结果目录)。优先用当前部署的，其次 E 盘。"""
-    scripts = [
-        os.path.join(app_dir, "人体初筛", "pose_screen.py"),
-        r"E:\createpicture\人体初筛\pose_screen.py",
-    ]
-    pythons = [
-        os.path.join(app_dir, "ComfyUI", "python_embeded", "python.exe"),
-        r"E:\createpicture\ComfyUI\python_embeded\python.exe",
-    ]
-    script = next((p for p in scripts if os.path.isfile(p)), "")
-    pyexe = next((p for p in pythons if os.path.isfile(p)), "")
-    result_dirs = [
-        r"E:\createpicture\人体初筛\结果",
-        os.path.join(app_dir, "人体初筛", "结果"),
-    ]
-    out = next((p for p in result_dirs if os.path.isdir(p)), result_dirs[-1])
+    """返回 (pose_screen.py, python.exe, 结果目录)，均相对当前程序目录。"""
+    script = os.path.join(app_dir, "人体初筛", "pose_screen.py")
+    if not os.path.isfile(script):
+        script = ""
+    pyexe = os.path.join(app_dir, "ComfyUI", "python_embeded", "python.exe")
+    if not os.path.isfile(pyexe):
+        pyexe = ""
+    out = os.path.join(app_dir, "人体初筛", "结果")
     return script, pyexe, out
 
 

@@ -11,12 +11,12 @@
   --all 全部重新筛（忽略已检查记录）
   --out <目录> 指定结果目录
 
-输出（默认在本目录 结果\）：
+输出（默认在本目录 结果/）：
   初筛结果_日期_时间.csv
-  疑似\      风险分 >= 阈值的图（复制一份，方便直接翻）
-  无法判断\  没检测到人的图（可能是特写/非人物/检测失败）
+  疑似/      风险分 >= 阈值的图（复制一份，方便直接翻）
+  无法判断/  没检测到人的图（可能是特写/非人物/检测失败）
 
-说明：这是「疑似」筛选，不是判决。姿态估计对遮挡、特写、NSFW 姿势误报较多，
+说明：这是「疑似」筛选，不是判决。姿态估计对遮挡、特写、复杂姿势误报较多，
       最后一定要人眼看一遍。
 """
 
@@ -32,12 +32,13 @@ import cv2
 import numpy as np
 
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.path.dirname(TOOL_DIR)
 DEFAULT_OUT = os.path.join(TOOL_DIR, "结果")
 
-# 默认扫描的出图目录（E盘版 + 桌面C盘版）
+# 默认扫描的出图目录（相对程序目录，便于仓库迁移）
 DEFAULT_INPUTS = [
-    r"E:\createpicture\出图\未同步",
-    r"C:\Users\17797\Desktop\createpicture\ComfyUI\ComfyUI\output",
+    os.path.join(BASE_DIR, "出图", "未同步"),
+    os.path.join(BASE_DIR, "ComfyUI", "ComfyUI", "output"),
 ]
 
 EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp")

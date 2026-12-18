@@ -4,7 +4,7 @@
 - 人物分组，每个人物下多条提示词（提示词1/2/3...）
 - 每条提示词可填：数目（出几张）、正、负
 - 支持添加/删除提示词、添加/删除人物
-- 一键开始，生成完后自动通过 Chrome 上传到 iCloud 照片
+- 项目队列、项目角色开关、按项目 LoRA、断点续跑、元数据图库、超分与内置看图器
 """
 
 import copy
@@ -61,23 +61,23 @@ def default_chars():
 def default_profiles():
     return [
         {
-            "name": "Animagine XL 4.0（C盘 · 8188）",
+            "name": "Animagine XL 4.0（本地 8188）",
             "server": "http://127.0.0.1:8188",
             "checkpoint": "animagine-xl-4.0.safetensors",
-            "comfy_output": r"C:\Users\17797\Desktop\createpicture\ComfyUI\ComfyUI\output",
+            "comfy_output": os.path.join(APP_DIR, "ComfyUI", "ComfyUI", "output"),
             "output_dir": "",
             "synced_dir": "",
-            "start_bat": r"C:\Users\17797\Desktop\createpicture\ComfyUI\run_nvidia_gpu.bat",
+            "start_bat": os.path.join(APP_DIR, "ComfyUI", "run_nvidia_gpu.bat"),
             "loras": [],
         },
         {
-            "name": "WAI-illustrious v17（E盘 · 8189）",
+            "name": "WAI-illustrious v17（本地 8189）",
             "server": "http://127.0.0.1:8189",
             "checkpoint": "waiIllustriousSDXL_v170.safetensors",
-            "comfy_output": r"E:\createpicture\出图\未同步",
-            "output_dir": r"E:\createpicture\出图\未同步",
-            "synced_dir": r"E:\createpicture\出图\已同步",
-            "start_bat": r"E:\createpicture\ComfyUI\run_nvidia_gpu.bat",
+            "comfy_output": os.path.join(APP_DIR, "出图", "未同步"),
+            "output_dir": os.path.join(APP_DIR, "出图", "未同步"),
+            "synced_dir": os.path.join(APP_DIR, "出图", "已同步"),
+            "start_bat": os.path.join(APP_DIR, "ComfyUI", "run_nvidia_gpu.bat"),
             "loras": [],
         },
     ]
@@ -85,10 +85,8 @@ def default_profiles():
 
 def default_start_bat(prof):
     server = str(prof.get("server", ""))
-    if ":8189" in server:
-        return r"E:\createpicture\ComfyUI\run_nvidia_gpu.bat"
-    if ":8188" in server:
-        return r"C:\Users\17797\Desktop\createpicture\ComfyUI\run_nvidia_gpu.bat"
+    if ":8189" in server or ":8188" in server:
+        return os.path.join(APP_DIR, "ComfyUI", "run_nvidia_gpu.bat")
     return ""
 
 
@@ -171,7 +169,7 @@ def available_loras(prof):
     return sorted(names, key=str.lower)
 
 
-SHARED_ROOT = r"C:\Users\17797\Desktop\createpicture"
+SHARED_ROOT = APP_DIR
 LORA_NOTES_PATH = os.path.join(SHARED_ROOT if os.path.isdir(SHARED_ROOT) else APP_DIR, "LoRA备注.json")
 
 
@@ -326,14 +324,7 @@ def load_base_config():
         cfg["profile"] = 1 if "8189" in str(cfg.get("server", "")) else 0
     cfg["profile"] = max(0, min(int(cfg.get("profile") or 0), len(profs) - 1))
     cfg.setdefault("custom_output_dir", "")
-    cfg.setdefault("upload", {})
-    cfg["upload"].setdefault("enabled", True)
-    cfg["upload"].setdefault("browser", "chrome")
-    cfg["upload"].setdefault("photos_url", "https://www.icloud.com/photos/")
-    cfg["upload"].setdefault("profile_dir", os.path.join(APP_DIR, ".chrome_icloud"))
-    cfg["upload"].setdefault("fallback_dir", os.path.join(APP_DIR, "待上传"))
-    cfg["upload"].setdefault("wait_seconds", 0)
-    # ---- 新结构：projects = [{name, characters:[{name/prompt/negative/count}]}] ----
+    # ---- 新结构：projects = [{name, characters:[{name/prompt/negative/count/enabled}]}] ----
     # 旧结构 characters = [{name, prompts:[...]}] 会自动迁移成 项目→人物
     projects = []
     raw_projects = cfg.get("projects")
@@ -904,56 +895,6 @@ class GenerateWorker(QThread):
         self.sig_done.emit(completed, new_files)
 
 
-class UploadWorker(QThread):
-    sig_log = Signal(str)
-    sig_done = Signal(bool)
-
-    def __init__(self, files, synced_dir=""):
-        super().__init__()
-        self.files = files
-        self.synced_dir = synced_dir
-
-    def run(self):
-        py = os.path.join(APP_DIR, "ComfyUI", "python_embeded", "python.exe")
-        script = os.path.join(APP_DIR, "upload_icloud.py")
-        if not os.path.exists(py) or not os.path.exists(script):
-            self.sig_log.emit("[上传] 找不到上传组件：%s" % py)
-            self.sig_done.emit(False)
-            return
-        env = dict(os.environ)
-        env["PYTHONUTF8"] = "1"
-        env["PYTHONIOENCODING"] = "utf-8"
-        try:
-            proc = subprocess.Popen(
-                [py, script, "--files"] + self.files,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                encoding="utf-8", errors="replace", env=env,
-                creationflags=0x08000000,
-            )
-            for line in proc.stdout:
-                line = line.rstrip()
-                if line:
-                    self.sig_log.emit(line)
-            code = proc.wait()
-            if code == 0 and self.synced_dir:
-                moved = 0
-                try:
-                    os.makedirs(self.synced_dir, exist_ok=True)
-                    for f in self.files:
-                        try:
-                            if os.path.exists(f):
-                                shutil.move(f, os.path.join(self.synced_dir, os.path.basename(f)))
-                                moved += 1
-                        except Exception as e:
-                            self.sig_log.emit("[移动] %s" % e)
-                    self.sig_log.emit("已把 %d 张上传完成的图移到：%s" % (moved, self.synced_dir))
-                except Exception as e:
-                    self.sig_log.emit("[移动] %s" % e)
-            self.sig_done.emit(code == 0)
-        except Exception as e:
-            self.sig_log.emit("[上传] 启动失败：%s" % e)
-            self.sig_done.emit(False)
-
 
 class ProjectRolesPanel(QWidget):
     """Right-hand panel: per-project character enable/count editing (embedded, shown on project click)."""
@@ -1297,7 +1238,6 @@ class MainWindow(QMainWindow):
         self.chars = self.projects[self.pidx]["characters"]
         self.cards = []
         self.worker = None
-        self.uploader = None
         self.post_win = None
         self.stop_event = threading.Event()
         self._loading = False
@@ -1401,10 +1341,6 @@ class MainWindow(QMainWindow):
         root.addLayout(top)
 
         top2 = QHBoxLayout()
-        self.chk_upload = QCheckBox("完成后自动上传到 iCloud（已停用，请手动上传）")
-        self.chk_upload.setChecked(False)
-        self.chk_upload.setEnabled(False)
-        top2.addWidget(self.chk_upload)
         self.chk_resume = ClickableCheckBox("断点续跑（跳过已完成的）")
         self.chk_resume.setChecked(bool(self.cfg.get("resume", True)))
         self.chk_resume.setCursor(Qt.PointingHandCursor)
@@ -1760,7 +1696,7 @@ class MainWindow(QMainWindow):
         except Exception:
             target, synced = "", ""
         self.edit_out.setText(target)
-        self.edit_out.setToolTip("新图会保存到这里；上传成功后移到：%s" % (synced or "（不自动移动）"))
+        self.edit_out.setToolTip("新图会保存到这里；已同步目录（仅作为兼容字段保留）：%s" % (synced or "（未设置）"))
 
     def ensure_comfyui(self, cfg, prof):
         """连不上就自动启动对应端的 ComfyUI 并等待就绪。"""
@@ -2460,7 +2396,6 @@ class MainWindow(QMainWindow):
         cfg["steps"] = int(self.sp_steps.value())
         cfg["cfg"] = float(self.sp_cfg.value())
         cfg["resume"] = bool(self.chk_resume.isChecked())
-        cfg["upload"]["enabled"] = bool(self.chk_upload.isChecked())
         cfg["projects"] = copy.deepcopy(self.projects)
         cfg["project"] = int(self.pidx)
         # 兼容旧字段（给命令行脚本兜底）：只镜像当前项目
@@ -2598,32 +2533,11 @@ class MainWindow(QMainWindow):
             self._finish_queue(False)
             return
 
-        if completed and self.chk_upload.isChecked() and files:
-            self.lbl_status.setText("上传中...")
-            self.uploader = UploadWorker(files, getattr(self, "_synced", ""))
-            self.uploader.sig_log.connect(self.append_log)
-            self.uploader.sig_done.connect(self.on_upload_done)
-            self.uploader.start()
-        else:
-            if completed and self.chk_upload.isChecked() and not files:
-                self.append_log("本次没有新生成的图，跳过上传。")
-            if getattr(self, "queue_running", False):
-                QTimer.singleShot(80, self._start_next_queue_project)
-            else:
-                self.btn_start.setEnabled(True)
-                self.btn_queue_start.setEnabled(True)
-
-    def on_upload_done(self, ok):
-        self.lbl_status.setText("全部完成" if ok else "上传未完成")
-        self.append_log("—— 上传%s ——" % ("完成" if ok else "未完成（图片已保留或复制到「待上传」）"))
         if getattr(self, "queue_running", False):
-            if ok:
-                QTimer.singleShot(80, self._start_next_queue_project)
-            else:
-                self._finish_queue(False)
-            return
-        self.btn_start.setEnabled(True)
-        self.btn_queue_start.setEnabled(True)
+            QTimer.singleShot(80, self._start_next_queue_project)
+        else:
+            self.btn_start.setEnabled(True)
+            self.btn_queue_start.setEnabled(True)
 
     def _abort_comfy(self, server):
         try:

@@ -1,109 +1,157 @@
 # createpicture
 
-一套本地的 **ComfyUI 二次元出图工具链**（Windows / NVIDIA，推荐 8G+ 显存；4G 可加 `--lowvram` 低显存尝试）。  
-在 ComfyUI 便携版外面封了一层 PySide6 图形界面，把「项目 → 人物」批量抽卡、断点续跑、模型环境切换、自定义出图目录、统计计数器都做成了点几下就能用的东西；另外附带 21:9 / 2K / 图生图工作流、waifu2x 超分和 DWPose 人体姿态初筛。
+一套本地的 **ComfyUI 二次元出图工作台**（Windows / NVIDIA，推荐 8GB+ 显存）：
+在 ComfyUI 便携版外面封了一层 PySide6 图形界面，把“项目 → 角色 → 批量抽卡 → 断点续跑 → 队列 → 超分 → 图库 / 反查 → 看图”串成一套顺手的本地工作流。
 
-> 个人自用/折腾向项目，不是商业产品。**仓库里不含模型、图片、ComfyUI 本体，也不含任何人的私有提示词。**
+> 个人自用 / 折腾向项目，不是商业产品。仓库**不含模型、图片、ComfyUI 本体，也不含任何人的私有提示词**；预览截图已打码，示例配置使用 SFW 提示词。
+>
+> 工具本身不限制生成内容，请自行遵守所在地法律、模型许可和发布平台规则；请勿用其生成或传播违法、侵权或涉及未成年人的内容。
 
-## 特性
+**快速链接：** [预览图](#预览) · [项目文档](项目文档.md) · [使用说明](使用说明.txt) · [更新记录](CHANGELOG.md) · [问题反馈](https://github.com/chang-nagato-meng/createpicture/issues) · [GitHub 仓库](https://github.com/chang-nagato-meng/createpicture)
 
-- **GUI 批量抽卡**：项目 → 人物卡片（每条含 正/负提示词、数目），支持添加/删除/一键清空、项目/人物改名
-- **人物拖动排序**：卡片左侧 `≡` 手柄按住拖动即可调整人物顺序（类似播放列表）；顺序会保存并同步断点键，生成中禁止拖动
-- **停止 / 彻底停止**：`停止` 中断当前任务并清空 ComfyUI 队列、保留断点进度；`彻底停止` 额外清除当前项目的断点进度，下次按当前最新的提示词和 LoRA 从头跑（已生成图片保留）
-- **断点续跑**：每完成一张记录进度，重开自动跳过已完成
-- **环境切换**：一个下拉切两套 ComfyUI / checkpoint（示例里的 Animagine XL 4.0 与 WAI-illustrious v17）
-- **LoRA 支持**：GUI 里为每个环境单独选择 LoRA 并设强度，生成时自动在 CheckpointLoader 后串 `LoraLoader`；支持多个叠加；每个 LoRA 可写备注（触发词/底模/版本）并上传预览缩略图（`LoRA备注.json` / `LoRA预览\` / `LoRA预览.json`），双击缩略图可看大图
-- **后处理窗口**：右上角「超分」开关打开独立窗口——列文件夹图片（绿色勾选、双击打开原图）、DWPose AI 分类（通过/疑似/无法判断）+ 筛选、分类后自动把疑似/无法判断移到指定文件夹、waifu2x 批量超分（2×/4×/8×、可跳过已有、可把原图移到回收站）
-- **自动启动 ComfyUI**：点开始时连不上会自动拉起对应端的启动脚本并等待就绪
-- **自定义出图目录**：新图从 ComfyUI 输出目录移动到你选的目录，上传成功后还可移动「已同步」
-- **统计计数器**：累计张数 / 今日张数 / 约多少张每小时（按实际生成耗时）
-- **查图 / 图库（C1）**：每张新图生成后写同名 `.json` sidecar（Prompt、Negative、Seed、模型、LoRA、参数、项目/人物），并增量写入 `图库索引.sqlite`；点「查图 / 图库」或把图片拖到按钮上，可单图反查参数、匹配当前配置并跳到人物；图库支持按 Prompt、LoRA 组合、Seed、项目、人物、模型搜索；旧图从 PNG 内嵌 `prompt` 元数据回填；旧项目名按 `项目别名.json` 映射成主界面同款 `[01] …` 显示；索引可随时「刷新/重建索引」；旧图当前用 PNG 内嵌元数据，不强制补 sidecar
-- **内置看图器**：图库/单图里点「打开图片」进入程序内看图窗口，按当前搜索结果顺序 `← 上一张` / `下一张 →` / `关闭`，键盘方向键和 Esc 也可用；窗口可缩放/最大化，支持 `适应窗口`、`1:1`、`放大 +`、`缩小 -`、Ctrl+滚轮缩放和滚动查看原始分辨率；另有「用系统看图器打开」
-- **优先超分版**：搜索/打开时默认优先显示超分图；有可用超分版的低分辨率原图会从搜索结果中折叠隐藏，拖动原图进查看器也会自动换成超分版；没有超分版时回退显示原图。原图仍保留在磁盘和索引里，可随时重建/查询
-- **超分图元数据继承**：waifu2x 超分成功后会复制原图元数据到新图 sidecar，记录 `derived_from` 与超分参数（×2/×4/×8、denoise），并写入图库；图库/反查仍能识别来自哪张原图、哪个 Prompt/Seed/LoRA
-- **按项目记住 LoRA**：LoRA 选择按「环境 + 项目」分别保存；切项目/切环境时自动加载各自上次的 LoRA 组合（当前项目原有的选择保留；其他项目首次切过去为空，各自选择一次即可）
-- **项目角色栏（点队列项目行展开）**：队列里的项目行点一下，主窗口最右侧展开「项目角色」栏：每个角色可勾选 `跑/不跑`、直接改张数，`全跑/全不跑`；修改立即保存并写回项目本身，队列行的人数/张数实时同步；主界面角色卡片也加了 `跑` 勾选，两边保持一致；主生成和队列都会跳过不跑的角色；右侧栏可用「收起」关闭
-- **单窗口 + 项目队列**：主窗口顶部三个标签页——`生成 / 队列`、`查图 / 图库`、`超分 / 分类`；查图和超分不再是独立窗口。生成页右侧是项目队列：勾选多个项目并拖动排序，`开始队列` 后按顺序自动切换项目、自动加载该项目在当前环境的 LoRA、连续跑完；支持 `停止队列`；空项目自动跳过；当前环境沿用主界面选择；`停止`/`彻底停止` 也会停队列；队列宽度可用中间分隔条左右拖动调整。复选框选中为绿底、未选中白底；拖拽排序不会删除项目（拖到列表外也不会丢）。点项目行可在右侧展开「项目角色」栏
-- **出图文件名**：`项目序号_人物名_序号.png`（例：`02_长门_001.png`）；项目序号为当前项目列表顺序（从 1 开始），同一项目下每个具体人物各自递增；旧图不改名
-- **21:9 预设**：1568×672；`03-2K放大.json` 一次出 2K（实测约 96 秒）
-- **waifu2x 批量超分**：拖放即可
-- **DWPose 人体初筛**：133 关键点自动筛疑似多手多脚/缺肢/多人/重叠的图，输出 CSV + 疑似文件夹
+![主界面：生成 / 队列 / 角色栏（敏感内容已打码）](preview/01-main-masked.png)
 
-## 目录
+<p align="center"><sub>演示截图：NSFW 提示词、项目名和本地路径已打码；实际界面不显示这些遮挡。</sub></p>
 
-```
-createpicture\
-├─ gui.py                 PySide6 图形界面（需打包或直接 python 运行）
-├─ auto_gen.py            配置 / ComfyUI HTTP API / 断点状态
-├─ upload_icloud.py       iCloud 网页上传（Playwright，默认停用）
-├─ postprocess.py         超分 / AI 分类 后处理窗口
-├─ image_meta.py          图片元数据解析 / sidecar 读写（PNG prompt 元数据）
-├─ image_library.py       SQLite 图库索引、去重、检索、回填
-├─ library_ui.py          查图 / 图库窗口与拖拽按钮
-├─ 配置.example.json       配置模板（复制为 配置.json 后改）
-├─ 项目文档.md             完整项目文档（人 + Agent 交接版）
-├─ 使用说明.txt
-├─ 工作流\                 01-文生图 / 02-图生图 / 03-2K放大
-├─ 人体初筛\               pose_screen.py + 说明 + bat
-├─ 双击-批量生图.bat / 双击-批量抽卡.bat
-└─ .gitignore
-```
+## 预览
 
-运行时会生成（**未入库**）：`ComfyUI\`（便携版+模型）、`waifu2x\`、`出图\`、`待上传\`、`配置.json`、`批量进度.json`、`生图统计.json`、`图库索引.sqlite`、每张新图旁边的同名 `.json` sidecar、`.chrome_icloud\`、`*.exe`。
+| 生成 / 队列 / 角色栏 | 查图 / 图库 | 超分 / 分类 |
+|---|---|---|
+| ![生成与队列](preview/01-main-masked.png) | ![图库搜索](preview/02-library-masked.png) | ![超分](preview/03-upscale-masked.png) |
 
-## 快速开始
+更多预览图在 [`preview/`](preview/)，均为打码演示版；真实截图请使用 SFW 内容自行替换。
 
-1. 下载 [ComfyUI Windows 便携版](https://github.com/comfyanonymous/ComfyUI/releases)（NVIDIA 版），解压到本目录的 `ComfyUI\`；
-2. 把模型放到 `ComfyUI\ComfyUI\models\checkpoints\`（示例用 Animagine XL 4.0 或 WAI-illustrious v17，SDXL 架构均可）；
-3. `复制 配置.example.json 配置.json`，按自己的路径改 `profiles` 里的 `comfy_output` / `start_bat`；
-4. 装 GUI 依赖到便携版 Python：`pip install PySide6`（初筛另需 `rtmlib onnxruntime opencv-python-headless`；上传另需 `playwright`）；
-5. 运行 `python gui.py`（或按 `项目文档.md` §7 用 PyInstaller 打包成单文件 exe）。
+## 这个工具适合谁
 
-### 硬件要求 / 低显存参考
+- 已经装好 **ComfyUI** 和一个可用的 SDXL 检查点，能出单张图，但每次跑多个角色 / 多个项目都要手动切提示词、改数量、盯进度；
+- 想用“项目 → 角色”的方式管理图，不希望每个角色都维护一份 ComfyUI 工作流；
+- 需要断点续跑、失败重试、按项目记住 LoRA、批量超分、出图后能反查 Prompt / Seed / LoRA；
+- 能接受本地部署和少量配置（需要自己准备 ComfyUI、模型和 LoRA）。
 
-- **推荐**：NVIDIA 8GB 显存（本项目在 RTX 4060 Laptop 8G 上，SDXL 1568×672 / 28 步约 22–26 秒一张）。
-- **4GB 显存（例如 GTX 1650 Ti）可以尝试**，但要降低预期：
-  - 在 `ComfyUI\run_nvidia_gpu.bat` 的 `main.py` 后加 `--lowvram` 再启动（建议系统内存 ≥16GB，ComfyUI 会把部分层放到内存）；
-  - 建议分辨率 1024×576 或 768×768，步数 20–24；先关掉浏览器/游戏等占显存的程序；
-  - 速度会明显变慢（每张可能几十秒到几分钟），**不要直接跑默认 1568×672 的 21:9，也不要跑 `03-2K放大.json`**；
-  - 想更轻松可以先换 SD1.5 模型 + 对应工作流（本仓库自带的 01/02/03 工作流按 SDXL 写）。
-- **磁盘**：ComfyUI + 一个 SDXL 模型约 7–8GB；模型不随仓库提供，需要自己下载。
-- **GPU 同时使用**：生图和游戏同时跑会抢 8G 显存/CPU/散热，容易掉帧或驱动重置；建议打完游戏再跑图。
+**不适合：** 完全没装过 ComfyUI 的纯新手（仓库不提供一键安装/模型下载）；想直接支持 Anima 等 UNet/CLIP/VAE 分离加载工作流的用户（当前只支持 `CheckpointLoaderSimple` 风格的 SDXL 检查点，见“已知限制”）。
 
-### 用后处理窗口（超分 / AI 分类）
+## 功能
 
-主界面右上角「超分」开关打开后：选文件夹 → 自动列出图片（默认全选）→ 可点「AI 分类本文件夹」按 `通过 / 疑似 / 无法判断` 标记并筛选 → 勾选要处理的图 → 设超分次数（每次 2×）、降噪、输出目录 → 开始超分。
-- AI 分类复用 `人体初筛\pose_screen.py` 与 `人体初筛\结果\已检查.json` 缓存（默认优先 E 盘结果目录）；仅标记/筛选，不改原图。
-- 超分使用 `waifu2x\waifu2x-ncnn-vulkan.exe`；输出默认在 `<源文件夹>\超分`，文件名 `原名_2x.png` 等。
-- “删除原图”默认关闭，开启后也只会移到 Windows 回收站。
+### 生成
 
-### 用 LoRA
-
-把 LoRA 放到 `ComfyUI\ComfyUI\models\loras\`，在 GUI 的「LoRA → 选择...」里勾选并设强度；触发词要自己写进人物提示词。LoRA 按「环境 + 项目」分别记住（`配置.json` 的 `profiles[i].project_loras`，当前项仍在 `profiles[i].loras`）。切项目/切环境会自动恢复该项目上次的 LoRA 组合。ComfyUI 官方节点 `LoraLoader` 会被自动串在模型与 CLIP 之间。
+- **项目 → 角色卡片**：每个角色维护 正/负提示词、张数、`跑/不跑` 开关；支持添加/删除、改名、拖动排序、一键清空。
+- **项目队列**：右侧队列勾选要连跑的项目，按住条目上下拖动排序；`开始队列` 后自动切项目、加载该项目在当前环境记住的 LoRA，逐个跑完。空的/全禁用的项目自动跳过。
+- **项目角色栏**：点队列里的项目行，右侧展开该项目的角色列表；直接勾选谁跑谁不跑、改张数，`全跑/全不跑`；改动立即写回项目并同步队列计数。主界面卡片和角色栏双向同步。
+- **断点续跑**：每完成一张记录进度，重开自动跳过已完成；`断点续跑` 可开关。
+- **停止 / 彻底停止**：`停止` 中断当前任务并清空 ComfyUI 队列、保留断点；`彻底停止` 额外清除当前项目在当前环境的断点。两者都会让项目队列停下。
+- **模型环境切换**：一个下拉切换多套 ComfyUI / 检查点 / 服务器 / 启动脚本；支持自动拉起 ComfyUI（配置了 `start_bat` 时）。
+- **LoRA**：按「环境 + 项目」分别记住选择；支持多个叠加、强度、备注、预览缩略图；生成时自动串到 CheckpointLoader 后面。
+- **自定义出图目录**：新图从 ComfyUI 输出目录移动到你指定的目录；文件名规则为 `项目序号_角色名_序号.png`。
+- **统计**：累计张数 / 今日张数 / 平均耗时 / 约每小时张数。
 
 ### 查图 / 图库
 
-- 主界面第二行右侧的 **`查图 / 图库`** 按钮：点击打开图库；把图片拖到按钮上直接单图反查。
-- 单图反查：优先读同名 `.json` sidecar；没有则读 PNG 内嵌 `prompt` 元数据；显示 Prompt、Negative、Seed、模型、LoRA、参数、项目/人物，并尝试匹配当前配置，可 `跳到匹配人物`、`复制 Prompt/Seed`、`打开图片`（程序内置看图器）。
-- 图库搜索：Prompt 包含/完全一致、LoRA（可多个、可只写一部分、精确组合）、Seed、项目、人物、模型；项目筛选显示主界面同款 `[序号] 项目名`；SQLite 索引默认在 `图库索引.sqlite`。
-- 内置看图器：按当前搜索结果顺序上一张/下一张，关闭即退出当前看图；不会去控制 Windows 自带看图软件窗口。窗口可自由缩放/最大化，默认适应窗口；要看清原始分辨率点 `1:1` 或 `放大 +`，放大后可拖动滚动条，支持 Ctrl+滚轮。
-- 超分输出（`<源文件夹>\超分\原名_2x.png` 等）会带原图 Prompt/Seed/模型/LoRA 的 sidecar，并记录 `derived_from` 与超分参数；重新打开图库或在超分后刷新/重建索引即可搜到。
-- `刷新/重建索引`：扫描当前配置相关的出图目录、E 盘出图、ComfyUI output 和待上传目录，按内容 hash 去重后重建；索引是派生缓存，可随时重建。
-- 旧图无需提前补 sidecar：直接解析 PNG 内嵌 `prompt` 元数据入库/反查；新图会在生成后写 sidecar 并增量入库。
+- 每张新图生成时同时写同名 `.json` sidecar（Prompt、Negative、Seed、模型、LoRA、参数、项目/角色、启用状态来源）。
+- `图库索引.sqlite` 是**可丢弃的派生缓存**：可随时刷新/重建；旧图从 PNG 内嵌的 `prompt` 元数据回填。
+- 支持按 Prompt 关键词、LoRA 组合、Seed、项目、角色、模型搜索；单图反查、匹配当前项目、跳到对应角色、复制 Prompt / Seed。
+- **优先超分版**：有可用超分图时，搜索/查看器默认优先显示超分图，原图折叠隐藏；没有超分图时回退原图。
+- **旧项目名别名**：本地 `项目别名.json` 把历史项目名映射到当前项目名（该文件不入库）。
+- **内置看图器**：按结果顺序上一张/下一张，窗口可缩放/最大化，支持 适应窗口 / 1:1 / 放大 / 缩小 / Ctrl+滚轮 / 滚动；方向键 `←` `→` 翻页、`Esc` 关闭（按钮或滚动区有焦点也生效）；另有“用系统看图器打开”。
 
-## 模型与许可
+### 超分 / 分类
 
-- [ComfyUI](https://github.com/comfyanonymous/ComfyUI)（GPL-3.0）
-- [Animagine XL 4.0](https://huggingface.co/cagliostrolab/animagine-xl-4.0)
-- [WAI-illustrious v17](https://huggingface.co/LyliaEngine/waiIllustriousSDXL_v170)
-- [waifu2x-ncnn-vulkan](https://github.com/nihui/waifu2x-ncnn-vulkan)
-- [rtmlib](https://github.com/Tau-J/rtmlib) / DWPose / RTMW（人体初筛）
-- [PySide6](https://www.qt.io/qt-for-python)
+- **waifu2x 批量超分**：2×/4×/8×、降噪、跳过已有输出、可选将原图移到回收站；输出默认在 `<源文件夹>/超分/原名_2x.png`。
+- **超分图元数据继承**：超分成功会复制原图元数据到新图 sidecar，记录 `derived_from`、`derived_from_name` 和 `upscale` 参数（工具/倍数/降噪），并增量写入图库。
+- **AI 分类**：复用 `人体初筛/pose_screen.py`（DWPose 133 关键点），按 `通过/疑似/无法判断/未分类` 标记、筛选；仅标记/筛选，不改原图。
+- 所有功能都在**同一个主窗口**的三个标签页里：`生成 / 队列`、`查图 / 图库`、`超分 / 分类`。
 
-各模型与组件许可以各自仓库为准；本项目代码未附带 LICENSE 声明。
+### 人体初筛
 
-## 免责声明
+- 独立的小工具：DWPose 检测疑似多手多脚/缺肢/多人/重叠的图，输出 CSV + 疑似文件夹；见 [`人体初筛/使用说明.txt`](人体初筛/使用说明.txt)。
 
-- 生成图像的内容合规性、版权与使用后果由使用者自行负责。
-- 请在自己的网络环境/local 法律允许范围内使用；生成的内容仅限个人本地使用，不要公开传播。
-- 本项目与 ComfyUI、各模型作者无隶属关系。
+### 交互细节
+
+- 项目队列复选框：**绿=参与队列，白=不参与**；角色栏复选框：**绿=跑，白=不跑**。两层勾选含义不同，界面文案会注明。
+- 列表拖拽采用鼠标事件驱动重排，不依赖 Qt 原生拖放：拖到列表外不会删除项目。
+- 日志与队列之间有可拖动分隔条；角色栏可“收起”。
+
+## 快速开始
+
+### 1. 准备
+
+1. 下载 [ComfyUI Windows 便携版](https://github.com/comfyanonymous/ComfyUI/releases)（NVIDIA 版），解压到本目录的 `ComfyUI/`；
+2. 准备一个 SDXL 检查点，放到 `ComfyUI/ComfyUI/models/checkpoints/`（示例用 Animagine XL 4.0 或 WAI-illustrious v17；模型不随仓库提供）；
+3. 把 `配置.example.json` 复制为 `配置.json`，按本机路径改 `profiles` 里的 `comfy_output` / `output_dir` / `start_bat` / `checkpoint`；
+4. 在 ComfyUI 的便携 Python 里安装 GUI 依赖：`ComfyUI\python_embeded\python.exe -m pip install PySide6`；AI 分类另需 `rtmlib onnxruntime opencv-python-headless`；超分需要 `waifu2x/waifu2x-ncnn-vulkan.exe`（见[相关链接](#相关链接与致谢)）；
+5. 运行 `python gui.py`（或双击打包好的 exe / `双击-批量生图.bat` 使用命令行版）。
+
+### 2. 第一次跑
+
+1. 顶部选项目 / 环境，填好角色卡片的提示词和张数；
+2. 右上角 `超分` 切到“超分 / 分类”页可先进行超分/分类，`查图 / 图库` 切到图库页；
+3. 需要连续跑多个项目：在右侧队列里勾选项目、拖好顺序，点 `开始队列`；
+4. 想只跑某个项目的部分角色：点队列里的项目行，在右侧角色栏勾选/改张数。
+
+### 3. 构建单文件 exe（可选）
+
+```powershell
+python -m PyInstaller --noconfirm --clean --onefile --noconsole --name "批量生图" `
+  --exclude-module playwright --exclude-module greenlet gui.py
+```
+
+> 打包后的 exe 需要放在仓库目录（或把 ComfyUI / 配置一起放过去）；仓库不提交 exe 和模型。
+
+## 目录结构
+
+```
+createpicture/
+├─ gui.py                  PySide6 主界面（生成 / 队列 / 图库 / 超分 三页）
+├─ auto_gen.py             配置读取 / ComfyUI HTTP API / 断点状态 / 命令行版
+├─ postprocess.py          超分 / AI 分类（嵌入主窗口）
+├─ image_meta.py           PNG prompt 解析 / sidecar 读写
+├─ image_library.py        SQLite 图库索引、检索、去重、旧项目别名
+├─ library_ui.py           查图 / 图库 + 内置看图器
+├─ 配置.example.json       配置模板（复制为 配置.json；示例为 SFW）
+├─ 项目文档.md             公开版项目文档 / 架构说明
+├─ 使用说明.txt            面向使用者的分步说明
+├─ CHANGELOG.md            更新记录
+├─ preview/                打码预览图
+├─ 工作流/                 手动用的 01-文生图 / 02-图生图 / 03-2K放大
+├─ 人体初筛/               pose_screen.py + 使用说明 + bat
+├─ 双击-批量生图.bat       命令行版启动脚本（auto_gen.py）
+└─ .gitignore
+```
+
+运行时会生成（**不入库**）：`ComfyUI/`（便携版+模型）、`waifu2x/`、`出图/`、`待上传/`、`配置.json`、`批量进度.json`、`生图统计.json`、`图库索引.sqlite`、每张新图旁边的 `.json` sidecar、`项目别名.json`、`LoRA备注.json`、`LoRA预览/`、`*.exe`。
+
+## 数据与元数据
+
+- **sidecar**：新图旁边的同名 `.json`，可在缺 PNG 元数据时恢复 Prompt/Seed/LoRA 等信息；超分图的 sidecar 额外带 `derived_from` 与 `upscale`。
+- **图库索引**：`图库索引.sqlite`，派生缓存，可删除重建；路径/项目/角色来自配置、sidecar 和文件名。
+- **断点**：`批量进度.json` 的 `done` 记录以 `环境|项目|角色序号|第k张` 为键；支持人物排序后的进度重映射。
+- **统计**：`生图统计.json` 保存累计/今日与生成记录。
+- **项目别名**：`项目别名.json` 是本地隐私文件（不入库），用于把历史项目名映射到当前项目名；新项目改名后可在 `项目别名.json` 追加映射并重建索引。
+
+## 已知限制
+
+- **只支持 Windows + NVIDIA**；显存建议 8GB+。4GB 卡可尝试 `--lowvram` 和更低分辨率，但速度/稳定性不保证。
+- **需要先装好 ComfyUI 和模型**；仓库不包含模型、ComfyUI 本体、LoRA 和工作流所需的第三方节点。
+- **模型结构限制**：生成图由 `CheckpointLoaderSimple` + `LoraLoader` + `KSampler` 构建，只支持单检查点 SDXL 风格；**Anima 等 UNet/CLIP/VAE 分离加载的工作流尚未支持**。需要 Anima 的话要加“通用工作流 JSON 导入”或单独适配。
+- **没有一键安装器**；首次配置需要手动改 `配置.json`。
+- **不包含 iCloud 自动上传**（旧版功能已移除，图片请手动上传）。
+- 图库/队列/角色栏为单机单用户设计；没有多用户、权限与云同步。
+- 预览图为打码演示图；真实截图请使用 SFW 内容，不要把你自己的私有提示词、项目名或账号路径发到公开仓库。
+
+## 相关链接与致谢
+
+- [ComfyUI](https://github.com/comfyanonymous/ComfyUI) · [ComfyUI Releases](https://github.com/comfyanonymous/ComfyUI/releases)
+- [waifu2x-ncnn-vulkan](https://github.com/nihui/waifu2x-ncnn-vulkan)（超分）
+- [rtmlib](https://github.com/Tau-J/rtmlib)（DWPose / RTMPose，AI 分类与人体初筛）
+- [PySide6](https://pypi.org/project/PySide6/)（Qt for Python）
+- [Animagine XL 4.0](https://huggingface.co/cagliostrolab/animagine-xl-4.0)（示例检查点；模型许可以模型页为准）
+- [GitHub 仓库](https://github.com/chang-nagato-meng/createpicture) · [Issues](https://github.com/chang-nagato-meng/createpicture/issues) · [预览图](preview/) · [项目文档](项目文档.md) · [使用说明](使用说明.txt)
+
+## 隐私与内容
+
+- 仓库不包含任何人的 `配置.json`、提示词、生成图片、图库、统计、`项目别名.json`、LoRA 备注/预览或测试截图原图。
+- `preview/` 里的截图已对 NSFW 提示词、项目名、LoRA 名称和本地路径做遮挡处理；不要用未打码截图替换。
+- 如果你基于本项目生成和分享内容，请自行确认模型许可、平台规则和年龄限制；不要生成或传播违法、侵权或涉及未成年人的内容。
+
+## License
+
+仓库当前未附带开源许可证。如需复用/分发，请先联系仓库作者确认授权；如果希望开放使用，建议补充 MIT / Apache-2.0 等许可证（尚未添加）。
