@@ -334,9 +334,14 @@ class PromptCard(QFrame):
         layout.setSpacing(6)
 
         head = QHBoxLayout()
-        title = QLabel("人物%d" % (index + 1))
-        title.setObjectName("title")
-        head.addWidget(title)
+        self.name_label = QLabel(data.get("name") or ("人物%d" % (index + 1)))
+        self.name_label.setObjectName("title")
+        head.addWidget(self.name_label)
+        btn_rename = QPushButton("改名")
+        btn_rename.setObjectName("small")
+        btn_rename.setToolTip("修改这个人物显示的名称")
+        btn_rename.clicked.connect(lambda: win.rename_prompt(self.index))
+        head.addWidget(btn_rename)
         head.addSpacing(18)
         head.addWidget(QLabel("数目："))
         self.spin = QSpinBox()
@@ -380,12 +385,20 @@ class PromptCard(QFrame):
             "count": int(self.spin.value()),
         }
 
+    def set_name(self, name):
+        self.name_label.setText(name)
+
 
 class LoraDialog(QDialog):
     def __init__(self, parent, names, selected, lora_dir=""):
         super().__init__(parent)
         self.setWindowTitle("选择 LoRA")
         self.resize(620, 460)
+        self.setStyleSheet("""
+            QCheckBox { font-size: 14px; color: #222; }
+            QCheckBox::indicator { width: 18px; height: 18px; border: 1px solid #b0b0b0; border-radius: 4px; background: #ffffff; }
+            QCheckBox::indicator:checked { background: #2ea44f; border: 1px solid #2ea44f; }
+        """)
         self.rows = []
         sel = {}
         for l in selected or []:
@@ -414,6 +427,8 @@ class LoraDialog(QDialog):
             row = QHBoxLayout()
             cb = QCheckBox(n)
             cb.setChecked(n in sel)
+            cb.setStyleSheet("color: #1a7f37; font-weight: bold;" if n in sel else "")
+            cb.toggled.connect(lambda checked, w=cb: w.setStyleSheet("color: #1a7f37; font-weight: bold;" if checked else ""))
             cb.setToolTip(n if n in known else n + "（未找到文件）")
             row.addWidget(cb, 1)
             row.addWidget(QLabel("强度"))
@@ -658,6 +673,10 @@ class MainWindow(QMainWindow):
         btn_del_char = QPushButton("－项目")
         btn_del_char.clicked.connect(self.remove_char)
         top.addWidget(btn_del_char)
+        btn_rename_project = QPushButton("改名")
+        btn_rename_project.setToolTip("修改当前项目的名称（会作为新图的文件名前缀）")
+        btn_rename_project.clicked.connect(self.rename_project)
+        top.addWidget(btn_rename_project)
         top.addSpacing(16)
 
         top.addWidget(QLabel("宽"))
@@ -814,8 +833,10 @@ class MainWindow(QMainWindow):
             if loras:
                 self.lbl_loras.setText("、".join(
                     "%s ×%.2f" % (l.get("name", "?"), float(l.get("strength", 0.8) or 0)) for l in loras))
+                self.lbl_loras.setStyleSheet("color: #1a7f37; font-weight: bold;")
             else:
-                self.lbl_loras.setText("无（未启用）")
+                self.lbl_loras.setText("")
+                self.lbl_loras.setStyleSheet("")
             self.lbl_loras.setToolTip(profile_lora_dir(prof) or "")
         except Exception:
             pass
@@ -967,7 +988,11 @@ class MainWindow(QMainWindow):
 
     def save_ui(self):
         self.chars = self.projects[self.pidx]["characters"]
-        self.chars[:] = [dict(name="人物%d" % (i + 1), **c.data()) for i, c in enumerate(self.cards)]
+        names = [str(self.chars[i].get("name") or "").strip() for i in range(len(self.chars))]
+        self.chars[:] = [
+            dict(name=(names[i] if i < len(names) and names[i] else "人物%d" % (i + 1)), **c.data())
+            for i, c in enumerate(self.cards)
+        ]
 
     def save_config(self):
         try:
@@ -993,6 +1018,41 @@ class MainWindow(QMainWindow):
                            "prompt": "", "negative": "", "count": 4})
         self.load_char()
         self.save_config()
+
+    def rename_prompt(self, index):
+        self.save_ui()
+        if not (0 <= index < len(self.chars)):
+            return
+        cur = self.chars[index].get("name") or ("人物%d" % (index + 1))
+        name, ok = QInputDialog.getText(self, "人物改名", "人物名称：", text=cur)
+        if not ok:
+            return
+        name = name.strip()
+        if not name:
+            return
+        self.chars[index]["name"] = name
+        if index < len(self.cards):
+            self.cards[index].set_name(name)
+        self.save_config()
+
+    def rename_project(self):
+        self.save_ui()
+        if not (0 <= self.pidx < len(self.projects)):
+            return
+        cur = self.projects[self.pidx]["name"]
+        name, ok = QInputDialog.getText(self, "项目改名", "项目名称（也会作为之后的文件名前缀）：", text=cur)
+        if not ok:
+            return
+        name = name.strip()
+        if not name or name == cur:
+            return
+        if any(p["name"] == name for p in self.projects):
+            QMessageBox.information(self, "提示", "已经有同名项目了，换个名字。")
+            return
+        self.projects[self.pidx]["name"] = name
+        self.refresh_combo()
+        self.save_config()
+        self.append_log("项目已改名：%s → %s" % (cur, name))
 
     def remove_prompt(self, index):
         self.save_ui()
