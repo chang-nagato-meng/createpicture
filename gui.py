@@ -1109,11 +1109,58 @@ class MainWindow(QMainWindow):
         # 初始化人物下拉
         self.refresh_combo()
         self.load_char(0)
+        self._ensure_project_lora_state()
         self.update_output_display()
         self.update_lora_label()
         self.update_stats_label()
 
     # ---------------- LoRA 选择 ----------------
+    def _current_project_name(self):
+        try:
+            return str(self.projects[self.pidx]["name"])
+        except Exception:
+            return ""
+
+    def _store_project_lora(self, profile_idx, project_name=None):
+        try:
+            prof = self.cfg["profiles"][int(profile_idx)]
+            name = project_name if project_name is not None else self._current_project_name()
+            if not name:
+                return
+            prof.setdefault("project_loras", {})[name] = copy.deepcopy(prof.get("loras") or [])
+        except Exception:
+            pass
+
+    def _store_current_project_lora(self):
+        try:
+            self._store_project_lora(int(self.model_combo.currentIndex()), self._current_project_name())
+        except Exception:
+            pass
+
+    def _load_project_lora(self, profile_idx, project_name=None):
+        try:
+            prof = self.cfg["profiles"][int(profile_idx)]
+            name = project_name if project_name is not None else self._current_project_name()
+            store = prof.get("project_loras") or {}
+            prof["loras"] = copy.deepcopy(store.get(name, []))
+        except Exception:
+            pass
+
+    def _ensure_project_lora_state(self):
+        try:
+            idx = int(self.model_combo.currentIndex())
+            prof = self.cfg["profiles"][idx]
+            name = self._current_project_name()
+            if not name:
+                return
+            store = prof.setdefault("project_loras", {})
+            if name in store:
+                prof["loras"] = copy.deepcopy(store[name])
+            else:
+                store[name] = copy.deepcopy(prof.get("loras") or [])
+        except Exception:
+            pass
+
     def choose_loras(self):
         idx = self.model_combo.currentIndex()
         prof = self.cfg["profiles"][idx]
@@ -1232,7 +1279,10 @@ class MainWindow(QMainWindow):
     def on_model_changed(self, idx):
         if self._loading or idx < 0:
             return
+        old_idx = int(self.cfg.get("profile", 0))
+        self._store_project_lora(old_idx, self._current_project_name())
         self.cfg["profile"] = idx
+        self._load_project_lora(idx, self._current_project_name())
         self.update_output_display()
         self.update_lora_label()
         self.save_config()
@@ -1310,11 +1360,14 @@ class MainWindow(QMainWindow):
     def on_char_changed(self, idx):
         if self._loading or idx < 0:
             return
+        self._store_current_project_lora()
         self.save_ui()
         self.pidx = idx
         self.cfg["project"] = idx
         self.chars = self.projects[idx]["characters"]
+        self._load_project_lora(int(self.model_combo.currentIndex()))
         self.load_char()
+        self.update_lora_label()
         self.save_config()
 
     def load_char(self, idx=None):
@@ -1343,6 +1396,7 @@ class MainWindow(QMainWindow):
 
     def save_config(self):
         try:
+            self._store_current_project_lora()
             cfg = self.collect_config()
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
                 json.dump(cfg, f, ensure_ascii=False, indent=2)
@@ -1397,7 +1451,12 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "提示", "已经有同名项目了，换个名字。")
             return
         self.projects[self.pidx]["name"] = name
+        for prof in self.cfg["profiles"]:
+            store = prof.get("project_loras") or {}
+            if cur in store:
+                store[name] = store.pop(cur)
         self.refresh_combo()
+        self.update_lora_label()
         self.save_config()
         self.append_log("项目已改名：%s → %s" % (cur, name))
 
@@ -1419,14 +1478,17 @@ class MainWindow(QMainWindow):
         if any(p["name"] == name for p in self.projects):
             QMessageBox.information(self, "提示", "已经有同名项目了，换个名字。")
             return
+        self._store_current_project_lora()
         self.save_ui()
         self.projects.append({"name": name, "characters": [
             {"name": "人物1", "prompt": "", "negative": "", "count": 4}]})
         self.pidx = len(self.projects) - 1
         self.cfg["project"] = self.pidx
         self.chars = self.projects[self.pidx]["characters"]
+        self._load_project_lora(int(self.model_combo.currentIndex()))
         self.refresh_combo()
         self.load_char()
+        self.update_lora_label()
         self.save_config()
 
     def remove_char(self):
@@ -1439,11 +1501,15 @@ class MainWindow(QMainWindow):
             return
         self.save_ui()
         del self.projects[self.pidx]
+        for prof in self.cfg["profiles"]:
+            (prof.get("project_loras") or {}).pop(name, None)
         self.pidx = max(0, self.pidx - 1)
         self.cfg["project"] = self.pidx
         self.chars = self.projects[self.pidx]["characters"]
+        self._load_project_lora(int(self.model_combo.currentIndex()))
         self.refresh_combo()
         self.load_char()
+        self.update_lora_label()
         self.save_config()
 
     def clear_project_progress(self, prof_name, proj_name):
@@ -1555,6 +1621,7 @@ class MainWindow(QMainWindow):
             return False
         if not (0 <= project_index < len(self.projects)):
             return False
+        self._store_current_project_lora()
         self.save_ui()
         self.pidx = project_index
         self.cfg["project"] = project_index
@@ -1562,7 +1629,9 @@ class MainWindow(QMainWindow):
         self.combo.setCurrentIndex(project_index)
         self.combo.blockSignals(False)
         self.chars = self.projects[project_index]["characters"]
+        self._load_project_lora(int(self.model_combo.currentIndex()))
         self.load_char()
+        self.update_lora_label()
         self.save_config()
         if 0 <= char_index < len(self.cards):
             card = self.cards[char_index]
@@ -1598,6 +1667,7 @@ class MainWindow(QMainWindow):
         return cfg
 
     def start_run(self):
+        self._store_current_project_lora()
         cfg = self.collect_config()
         prof = pick_profile(cfg)
         cfg["server"] = prof.get("server", cfg["server"])

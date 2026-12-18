@@ -10,13 +10,13 @@ if _APP_DIR not in sys.path:
 import image_meta
 import image_library
 
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QUrl, Signal, QTimer
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
-    QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox,
-    QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem, QTabWidget,
-    QVBoxLayout, QWidget,
+    QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox,
+    QPlainTextEdit, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem,
+    QTabWidget, QVBoxLayout, QWidget,
 )
 
 
@@ -61,8 +61,13 @@ class ImageViewerDialog(QDialog):
                     self.index = i
                     break
         self._pix = None
+        self.fit_mode = True
+        self.zoom = 1.0
+        self._display_scale = 1.0
         self.setWindowTitle("看图")
         self.resize(1280, 850)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint)
+        self.setSizeGripEnabled(True)
         self.setStyleSheet(
             "QDialog { background: #111; } QLabel { color: #ddd; } "
             "QPushButton { padding: 5px 12px; }")
@@ -77,6 +82,19 @@ class ImageViewerDialog(QDialog):
         top.addWidget(self.btn_next)
         self.lbl_pos = QLabel("")
         top.addWidget(self.lbl_pos, 1)
+        self.btn_fit = QPushButton("适应窗口")
+        self.btn_fit.clicked.connect(self.fit_to_window)
+        top.addWidget(self.btn_fit)
+        self.btn_actual = QPushButton("1:1")
+        self.btn_actual.setToolTip("按原始像素显示（可滚动/放大）")
+        self.btn_actual.clicked.connect(self.actual_size)
+        top.addWidget(self.btn_actual)
+        self.btn_zoom_in = QPushButton("放大 +")
+        self.btn_zoom_in.clicked.connect(self.zoom_in)
+        top.addWidget(self.btn_zoom_in)
+        self.btn_zoom_out = QPushButton("缩小 -")
+        self.btn_zoom_out.clicked.connect(self.zoom_out)
+        top.addWidget(self.btn_zoom_out)
         self.btn_sys = QPushButton("用系统看图器打开")
         self.btn_sys.clicked.connect(self.open_system)
         top.addWidget(self.btn_sys)
@@ -84,28 +102,90 @@ class ImageViewerDialog(QDialog):
         self.btn_close.clicked.connect(self.accept)
         top.addWidget(self.btn_close)
         root.addLayout(top)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(False)
+        self.scroll.setAlignment(Qt.AlignCenter)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setStyleSheet("QScrollArea { background: #000; border: none; }")
         self.image_label = QLabel("")
         self.image_label.setAlignment(Qt.AlignCenter)
-        self.image_label.setMinimumSize(320, 240)
         self.image_label.setStyleSheet("background: #000;")
-        root.addWidget(self.image_label, 1)
+        self.scroll.setWidget(self.image_label)
+        root.addWidget(self.scroll, 1)
         self.lbl_info = QLabel("")
         self.lbl_info.setWordWrap(True)
         root.addWidget(self.lbl_info)
         self._show_current()
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Left:
+        key = event.key()
+        if key == Qt.Key_Left:
             self.prev_image()
-        elif event.key() == Qt.Key_Right:
+        elif key == Qt.Key_Right:
             self.next_image()
-        elif event.key() == Qt.Key_Escape:
+        elif key == Qt.Key_Escape:
             self.accept()
+        elif key in (Qt.Key_Plus, Qt.Key_Equal):
+            self.zoom_in()
+        elif key in (Qt.Key_Minus, Qt.Key_Underscore):
+            self.zoom_out()
+        elif key == Qt.Key_1:
+            self.actual_size()
+        elif key == Qt.Key_0:
+            self.fit_to_window()
         else:
             super().keyPressEvent(event)
 
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.ControlModifier:
+            if event.angleDelta().y() > 0:
+                self.zoom_in()
+            else:
+                self.zoom_out()
+            event.accept()
+        else:
+            super().wheelEvent(event)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if self.fit_mode:
+            QTimer.singleShot(0, self._rescale)
+
+    def _fit_scale(self):
+        if not self._pix or self._pix.isNull():
+            return 1.0
+        vp = self.scroll.viewport().size()
+        if vp.width() < 20 or vp.height() < 20:
+            return 1.0
+        return min(vp.width() / max(1, self._pix.width()),
+                   vp.height() / max(1, self._pix.height()), 1.0)
+
+    def fit_to_window(self):
+        self.fit_mode = True
+        self._rescale()
+
+    def actual_size(self):
+        self.fit_mode = False
+        self.zoom = 1.0
+        self._rescale()
+
+    def zoom_in(self):
+        if not self._pix or self._pix.isNull():
+            return
+        if self.fit_mode:
+            self.zoom = self._fit_scale()
+            self.fit_mode = False
+        self.zoom = min(4.0, self.zoom * 1.25)
+        self._rescale()
+
+    def zoom_out(self):
+        if not self._pix or self._pix.isNull():
+            return
+        if self.fit_mode:
+            self.zoom = self._fit_scale()
+            self.fit_mode = False
+        self.zoom = max(0.1, self.zoom / 1.25)
         self._rescale()
 
     def _show_current(self):
@@ -114,10 +194,13 @@ class ImageViewerDialog(QDialog):
             self.btn_prev.setEnabled(False)
             self.btn_next.setEnabled(False)
             self.btn_sys.setEnabled(False)
+            self.btn_fit.setEnabled(False)
+            self.btn_actual.setEnabled(False)
+            self.btn_zoom_in.setEnabled(False)
+            self.btn_zoom_out.setEnabled(False)
             return
         p = self.paths[self.index]
         self._pix = QPixmap(p)
-        self.lbl_pos.setText("%d / %d  ·  %s" % (self.index + 1, len(self.paths), os.path.basename(p)))
         self.btn_prev.setEnabled(self.index > 0)
         self.btn_next.setEnabled(self.index < len(self.paths) - 1)
         self.btn_sys.setEnabled(True)
@@ -134,18 +217,46 @@ class ImageViewerDialog(QDialog):
             bits.append("Seed " + str(meta.get("seed")))
         if meta.get("loras"):
             bits.append("LoRA " + _lora_text(meta.get("loras")))
+        if meta.get("derived_from"):
+            bits.append("超分自 " + str(meta.get("derived_from_name") or os.path.basename(meta.get("derived_from"))))
         self.lbl_info.setText(" ｜ ".join(bits))
         self._rescale()
+        QTimer.singleShot(0, self._rescale)
+
+    def _update_header(self):
+        if not self.paths or not self._pix or self._pix.isNull():
+            return
+        p = self.paths[self.index]
+        self.lbl_pos.setText("%d / %d  ·  %s  ·  %d×%d  ·  %d%%" % (
+            self.index + 1, len(self.paths), os.path.basename(p),
+            self._pix.width(), self._pix.height(), int(round(self._display_scale * 100))))
 
     def _rescale(self):
-        if self._pix is not None and not self._pix.isNull():
-            size = self.image_label.size()
-            if size.width() < 20 or size.height() < 20:
-                return
-            self.image_label.setPixmap(self._pix.scaled(
-                size, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        elif self.paths:
-            self.image_label.setText("无法读取图片")
+        if self._pix is None or self._pix.isNull():
+            if self.paths:
+                self.image_label.setText("无法读取图片")
+            return
+        w, h = self._pix.width(), self._pix.height()
+        if self.fit_mode:
+            scale = self._fit_scale()
+            if abs(scale - 1.0) < 1e-6:
+                pix = self._pix
+            else:
+                pix = self._pix.scaled(max(1, int(w * scale)), max(1, int(h * scale)),
+                                       Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self.image_label.setPixmap(pix)
+            self.image_label.resize(pix.size())
+            self._display_scale = (pix.width() / w) if w else 1.0
+        else:
+            if abs(self.zoom - 1.0) < 1e-6:
+                pix = self._pix
+            else:
+                pix = self._pix.scaled(max(1, int(w * self.zoom)), max(1, int(h * self.zoom)),
+                                       Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self.image_label.setPixmap(pix)
+            self.image_label.resize(pix.size())
+            self._display_scale = (pix.width() / w) if w else 1.0
+        self._update_header()
 
     def prev_image(self):
         if self.paths and self.index > 0:
@@ -602,6 +713,13 @@ class ImageLookupDialog(QDialog):
             return "\n".join(lines)
         if meta.get("created_at"):
             lines.append("生成时间：" + str(meta.get("created_at")))
+        if meta.get("derived_from"):
+            lines.append("派生自：" + str(meta.get("derived_from_name") or meta.get("derived_from")))
+        if isinstance(meta.get("upscale"), dict):
+            up = meta.get("upscale") or {}
+            lines.append("超分：×%s · rounds %s · denoise %s · %s" % (
+                up.get("scale", "?"), up.get("rounds", "?"), up.get("denoise", "?"),
+                up.get("tool", "")))
         labels = image_meta.project_char_labels(meta)
         lines.append("项目/人物（元数据或文件名）：" + (labels or "未记录（旧图，可按当前配置匹配）"))
         if self.matches:

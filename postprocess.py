@@ -23,6 +23,9 @@ from PySide6.QtWidgets import (
     QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+import image_library
+import image_meta
+
 IMG_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
 CATS = ["通过", "疑似", "无法判断", "未分类"]
 
@@ -74,6 +77,31 @@ class UpscaleWorker(QThread):
         self.stop = stop_event
         self.app_dir = app_dir
 
+    def _write_upscale_meta(self, src, final, rounds, denoise):
+        """Carry original generation metadata to the upscaled image as a sidecar."""
+        try:
+            meta = dict(image_meta.read_image_meta(src))
+            meta.pop("_source", None)
+            meta["image"] = os.path.basename(final)
+            meta["source"] = "upscale"
+            meta["derived_from"] = src
+            meta["derived_from_name"] = os.path.basename(src)
+            meta["upscale"] = {
+                "tool": "waifu2x-ncnn-vulkan",
+                "rounds": int(rounds),
+                "scale": 2 ** int(rounds),
+                "denoise": int(denoise),
+            }
+            image_meta.write_sidecar(final, meta)
+            try:
+                image_library.upsert_generated(final, image_library.DEFAULT_DB_PATH)
+            except Exception:
+                pass
+            return True
+        except Exception as e:
+            self.sig_log.emit("[元数据] 超分图写入失败：%s" % e)
+            return False
+
     def run(self):
         exe = os.path.join(self.app_dir, "waifu2x", "waifu2x-ncnn-vulkan.exe")
         model = os.path.join(self.app_dir, "waifu2x", "models-cunet")
@@ -100,6 +128,8 @@ class UpscaleWorker(QThread):
             final = os.path.join(self.out_dir, base + suffix + ".png")
             if self.skip_existing and os.path.exists(final):
                 skip += 1
+                if not os.path.exists(image_meta.sidecar_path(final)):
+                    self._write_upscale_meta(src, final, self.rounds, self.denoise)
                 self.sig_log.emit("[%d/%d] 已存在，跳过：%s" % (idx, total, name))
                 self.sig_progress.emit(idx, total)
                 continue
@@ -133,6 +163,7 @@ class UpscaleWorker(QThread):
 
             if err is None:
                 ok += 1
+                self._write_upscale_meta(src, final, self.rounds, self.denoise)
                 if self.delete_original:
                     try:
                         if not QFile.moveToTrash(src):
