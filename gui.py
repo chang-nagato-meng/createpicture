@@ -921,6 +921,71 @@ class UploadWorker(QThread):
             self.sig_done.emit(False)
 
 
+class QueueListWidget(QListWidget):
+    """Queue list with safe internal reorder (never drops/removes items when released outside)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._drag_row = -1
+
+    def startDrag(self, supportedActions):
+        self._drag_row = self.currentRow()
+        try:
+            # Copy-only avoids Qt's native MoveAction deleting a row when dropped outside the list.
+            # Our dropEvent below performs the actual reorder inside this widget.
+            super().startDrag(Qt.CopyAction)
+        finally:
+            self._drag_row = -1
+
+    def _move_row(self, src, dest):
+        if src < 0 or src >= self.count():
+            return False
+        dest = max(0, min(int(dest), self.count() - 1))
+        if dest == src:
+            return False
+        item = self.takeItem(src)
+        if item is None:
+            return False
+        self.insertItem(dest, item)
+        self.setCurrentRow(dest)
+        self.viewport().update()
+        return True
+
+    def dropEvent(self, event):
+        try:
+            if event.source() is not self:
+                event.ignore()
+                return
+            src = self._drag_row if self._drag_row >= 0 else self.currentRow()
+            if src < 0 or src >= self.count():
+                event.ignore()
+                return
+            try:
+                pos = event.position().toPoint()
+            except Exception:
+                pos = event.pos()
+            idx = self.indexAt(pos)
+            dest = self.count()
+            if idx.isValid():
+                dest = idx.row()
+                try:
+                    ind = self.dropIndicatorPosition()
+                except Exception:
+                    ind = QAbstractItemView.OnItem
+                if ind in (QAbstractItemView.BelowItem, QAbstractItemView.OnItem):
+                    dest += 1
+                elif ind == QAbstractItemView.AboveItem:
+                    pass
+            if dest > src:
+                dest -= 1
+            self._move_row(src, dest)
+            # Accept as the copy action so QAbstractItemView.startDrag never removes the source row;
+            # the row was already moved manually above.
+            event.acceptProposedAction()
+        except Exception:
+            event.ignore()
+
+
 class ProjectQueuePanel(QWidget):
     """Right-side project queue panel embedded in the main window."""
 
@@ -932,7 +997,14 @@ class ProjectQueuePanel(QWidget):
         self.setStyleSheet(
             "QWidget#queuePanel { background: #f2f3f5; border-left: 1px solid #d8d8d8; }"
             "QLabel#hint { color: #555; } QLabel#qtitle { font-size: 15px; font-weight: bold; color: #222; }"
-            "QFrame#queueBox { border: 1px solid #d8d8d8; border-radius: 6px; background: #fafafa; }")
+            "QFrame#queueBox { border: 1px solid #d8d8d8; border-radius: 6px; background: #fafafa; }"
+            "QListWidget { background: #ffffff; border: 1px solid #d8d8d8; border-radius: 4px; outline: 0; }"
+            "QListWidget::item { padding: 5px 4px; border-radius: 4px; }"
+            "QListWidget::item:selected { background: #e8f1ff; color: #111; }"
+            "QListWidget::item:hover { background: #f2f7ff; }"
+            "QListWidget::indicator { width: 18px; height: 18px; border: 1px solid #b0b0b0; border-radius: 4px; background: #ffffff; }"
+            "QListWidget::indicator:hover { border-color: #2ea44f; }"
+            "QListWidget::indicator:checked { background: #2ea44f; border: 1px solid #2ea44f; }")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 10, 10, 8)
         lay.setSpacing(6)
@@ -974,10 +1046,10 @@ class ProjectQueuePanel(QWidget):
         qhead.addWidget(self.btn_queue_stop)
         qlay.addLayout(qhead)
 
-        self.queue_list = QListWidget()
+        self.queue_list = QueueListWidget()
         self.queue_list.setMinimumHeight(140)
         self.queue_list.setDragDropMode(QAbstractItemView.InternalMove)
-        self.queue_list.setDefaultDropAction(Qt.MoveAction)
+        self.queue_list.setDefaultDropAction(Qt.CopyAction)
         self.queue_list.setDragEnabled(True)
         self.queue_list.setAcceptDrops(True)
         self.queue_list.setDropIndicatorShown(True)
