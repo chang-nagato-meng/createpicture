@@ -18,8 +18,8 @@ import threading
 import time
 import uuid
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl
+from PySide6.QtGui import QFont, QPixmap, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFrame, QHBoxLayout, QFileDialog, QInputDialog, QLabel, QLineEdit, QMainWindow,
@@ -187,6 +187,37 @@ def save_lora_notes(notes):
         os.replace(tmp, LORA_NOTES_PATH)
     except Exception:
         pass
+
+
+LORA_PREVIEW_DIR = os.path.join(SHARED_ROOT if os.path.isdir(SHARED_ROOT) else APP_DIR, "LoRA预览")
+LORA_PREVIEW_MAP_PATH = os.path.join(SHARED_ROOT if os.path.isdir(SHARED_ROOT) else APP_DIR, "LoRA预览.json")
+
+
+def load_lora_previews():
+    try:
+        with open(LORA_PREVIEW_MAP_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_lora_previews(mapping):
+    try:
+        tmp = LORA_PREVIEW_MAP_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(mapping, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, LORA_PREVIEW_MAP_PATH)
+    except Exception:
+        pass
+
+
+class PreviewLabel(QLabel):
+    doubleClicked = Signal()
+
+    def mouseDoubleClickEvent(self, event):
+        self.doubleClicked.emit()
+        super().mouseDoubleClickEvent(event)
 
 
 # ---------------- 出图计数（累计 / 今日 / 效率） ----------------
@@ -417,13 +448,14 @@ class LoraDialog(QDialog):
     def __init__(self, parent, names, selected, lora_dir="", notes=None):
         super().__init__(parent)
         self.setWindowTitle("选择 LoRA")
-        self.resize(860, 480)
+        self.resize(1000, 620)
         self.setStyleSheet("""
             QCheckBox { font-size: 14px; color: #222; }
             QCheckBox::indicator { width: 18px; height: 18px; border: 1px solid #b0b0b0; border-radius: 4px; background: #ffffff; }
             QCheckBox::indicator:checked { background: #2ea44f; border: 1px solid #2ea44f; }
         """)
         self.rows = []
+        self.preview_map = load_lora_previews()
         sel = {}
         note_map = dict(notes or {})
         for l in selected or []:
@@ -451,29 +483,47 @@ class LoraDialog(QDialog):
         v.setSpacing(6)
         known = set(names)
         for n in all_names:
-            row = QHBoxLayout()
+            outer = QHBoxLayout()
+            thumb = PreviewLabel()
+            thumb.setFixedSize(96, 96)
+            thumb.setAlignment(Qt.AlignCenter)
+            thumb.setStyleSheet("border:1px solid #c9c9c9; background:#fafafa; color:#999; font-size:11px;")
+            thumb.setCursor(Qt.PointingHandCursor)
+            thumb.doubleClicked.connect(lambda name=n: self.open_preview(name))
+            outer.addWidget(thumb)
+            right = QVBoxLayout()
+            line1 = QHBoxLayout()
             cb = QCheckBox(n)
             cb.setChecked(n in sel)
             cb.setStyleSheet("color: #1a7f37; font-weight: bold;" if n in sel else "")
             cb.toggled.connect(lambda checked, w=cb: w.setStyleSheet("color: #1a7f37; font-weight: bold;" if checked else ""))
             cb.setToolTip(n if n in known else n + "（未找到文件）")
-            row.addWidget(cb, 2)
-            row.addWidget(QLabel("强度"))
+            line1.addWidget(cb, 1)
+            line1.addWidget(QLabel("强度"))
             sp = QDoubleSpinBox()
             sp.setRange(0.0, 2.0)
             sp.setSingleStep(0.05)
             sp.setDecimals(2)
             sp.setValue(sel.get(n, 0.8))
             sp.setFixedWidth(70)
-            row.addWidget(sp)
-            row.addWidget(QLabel("备注"))
+            line1.addWidget(sp)
+            btn_prev = QPushButton("上传预览")
+            btn_prev.setToolTip("选一张图作为这个 LoRA 的预览（存到 createpicture\\LoRA预览\\）")
+            btn_prev.clicked.connect(lambda checked=False, name=n: self.upload_preview(name))
+            line1.addWidget(btn_prev)
+            line1.addStretch(1)
+            right.addLayout(line1)
+            line2 = QHBoxLayout()
+            line2.addWidget(QLabel("备注"))
             note = QLineEdit()
             note.setPlaceholderText("触发词 / 底模 / 版本 / 来源...")
             note.setText(note_map.get(n, ""))
-            note.setMinimumWidth(300)
-            row.addWidget(note, 3)
-            v.addLayout(row)
-            self.rows.append((n, cb, sp, note))
+            line2.addWidget(note, 1)
+            right.addLayout(line2)
+            outer.addLayout(right, 1)
+            v.addLayout(outer)
+            self.rows.append((n, cb, sp, note, thumb))
+            self._apply_thumb(thumb, n)
         if not all_names:
             v.addWidget(QLabel("（没有找到 LoRA 文件）"))
         v.addStretch(1)
@@ -484,16 +534,61 @@ class LoraDialog(QDialog):
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
 
+    def _preview_path(self, name):
+        fn = self.preview_map.get(name)
+        if not fn:
+            return ""
+        return os.path.join(LORA_PREVIEW_DIR, fn)
+
+    def _apply_thumb(self, thumb, name):
+        path = self._preview_path(name)
+        pm = QPixmap(path) if path and os.path.isfile(path) else QPixmap()
+        if pm.isNull():
+            thumb.setPixmap(QPixmap())
+            thumb.setText("无预览\n双击/上传")
+            thumb.setToolTip("还没上传预览图；点右侧「上传预览」")
+        else:
+            thumb.setText("")
+            thumb.setPixmap(pm.scaled(thumb.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            thumb.setToolTip("双击打开预览\n" + path)
+
+    def upload_preview(self, name):
+        src, _ = QFileDialog.getOpenFileName(self, "选择预览图", "",
+                                             "图片 (*.png *.jpg *.jpeg *.webp *.bmp)")
+        if not src:
+            return
+        try:
+            os.makedirs(LORA_PREVIEW_DIR, exist_ok=True)
+            ext = os.path.splitext(src)[1].lower() or ".png"
+            key = auto_gen.safe_name(name) + ext
+            dst = os.path.join(LORA_PREVIEW_DIR, key)
+            shutil.copy2(src, dst)
+            self.preview_map[name] = key
+            save_lora_previews(self.preview_map)
+            for n, cb, sp, note, thumb in self.rows:
+                if n == name:
+                    self._apply_thumb(thumb, name)
+                    break
+        except Exception as e:
+            QMessageBox.warning(self, "上传预览失败", str(e))
+
+    def open_preview(self, name):
+        path = self._preview_path(name)
+        if path and os.path.isfile(path):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        else:
+            QMessageBox.information(self, "提示", "这个 LoRA 还没有上传预览图。")
+
     def result_loras(self):
         out = []
-        for n, cb, sp, note in self.rows:
+        for n, cb, sp, note, thumb in self.rows:
             if cb.isChecked():
                 out.append({"name": n, "strength": round(float(sp.value()), 2),
                             "note": note.text().strip()})
         return out
 
     def result_notes(self):
-        return {n: note.text().strip() for n, cb, sp, note in self.rows}
+        return {n: note.text().strip() for n, cb, sp, note, thumb in self.rows}
 
 
 class GenerateWorker(QThread):

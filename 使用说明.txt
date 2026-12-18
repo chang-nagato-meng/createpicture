@@ -194,6 +194,8 @@ A 能。ComfyUI 和 waifu2x 都是绿色版，整个 createpicture 挪到别的�
    每个环境（C/E）的 LoRA 选择分开保存；「清空」可一键取消。
    选择弹窗里每个 LoRA 多一栏「备注」，可写触发词/底模/版本/来源，
    备注存在 createpicture\LoRA备注.json（取消勾选也不会丢）；主界面悬停 LoRA 行可看。
+   每个 LoRA 左侧有预览缩略图：点「上传预览」选图（存 createpicture\LoRA预览\，
+   映射在 LoRA预览.json）；双击缩略图可打开大图。
 3. 触发词（trigger words）要你自己写进人物提示词。
 4. 兼容性：WAI-illustrious v17 用 Illustrious / SDXL 版；
    Animagine XL 4.0 用 SDXL 版；Pony / Anima / Flux / SD1.5 版别混用。

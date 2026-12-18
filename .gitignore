@@ -18,5 +18,7 @@ __pycache__/
 batch_gen.py
 batch_gen.py.bak*
 
-# 个人 LoRA 备注（触发词等）
+# 个人 LoRA 备注（触发词等）与预览图
 LoRA备注.json
+LoRA预览.json
+LoRA预览/
