@@ -22,10 +22,10 @@ import uuid
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QMimeData
 from PySide6.QtGui import QFont, QPixmap, QDesktopServices, QDrag
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QFrame, QHBoxLayout, QFileDialog, QInputDialog, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox,
-    QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QDoubleSpinBox, QFrame, QHBoxLayout, QFileDialog, QInputDialog, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
+    QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
 if getattr(sys, "frozen", False):
@@ -925,7 +925,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("批量生图")
-        self.resize(1020, 800)
+        self.resize(1020, 900)
         self.cfg = load_base_config()
         self.projects = self.cfg["projects"]
         self.pidx = int(self.cfg["project"])
@@ -1100,9 +1100,59 @@ class MainWindow(QMainWindow):
 
         self.log_edit = QPlainTextEdit()
         self.log_edit.setReadOnly(True)
-        self.log_edit.setFixedHeight(150)
+        self.log_edit.setFixedHeight(140)
         self.log_edit.setPlaceholderText("运行日志...")
         root.addWidget(self.log_edit)
+
+        # ---------------- 底部：项目队列 ----------------
+        queue_frame = QFrame()
+        queue_frame.setObjectName("queueBox")
+        queue_frame.setStyleSheet(
+            "QFrame#queueBox { border: 1px solid #d8d8d8; border-radius: 6px; background: #fafafa; }")
+        qlay = QVBoxLayout(queue_frame)
+        qlay.setContentsMargins(8, 6, 8, 6)
+        qlay.setSpacing(4)
+        qhead = QHBoxLayout()
+        qhead.addWidget(QLabel("项目队列（按顺序连续跑；拖拽调整顺序）"))
+        self.lbl_queue_status = QLabel("未开始")
+        self.lbl_queue_status.setStyleSheet("color: #666;")
+        qhead.addWidget(self.lbl_queue_status)
+        qhead.addStretch(1)
+        self.btn_queue_all = QPushButton("全选")
+        self.btn_queue_all.setObjectName("small")
+        self.btn_queue_all.clicked.connect(self.queue_select_all)
+        qhead.addWidget(self.btn_queue_all)
+        self.btn_queue_clear = QPushButton("清空")
+        self.btn_queue_clear.setObjectName("small")
+        self.btn_queue_clear.clicked.connect(self.queue_select_none)
+        qhead.addWidget(self.btn_queue_clear)
+        self.btn_queue_start = QPushButton("开始队列")
+        self.btn_queue_start.setObjectName("primary")
+        self.btn_queue_start.clicked.connect(self.start_queue)
+        qhead.addWidget(self.btn_queue_start)
+        self.btn_queue_stop = QPushButton("停止队列")
+        self.btn_queue_stop.setEnabled(False)
+        self.btn_queue_stop.clicked.connect(self.stop_queue)
+        qhead.addWidget(self.btn_queue_stop)
+        qlay.addLayout(qhead)
+        self.queue_list = QListWidget()
+        self.queue_list.setFixedHeight(92)
+        self.queue_list.setDragDropMode(QAbstractItemView.InternalMove)
+        self.queue_list.setDefaultDropAction(Qt.MoveAction)
+        self.queue_list.setDragEnabled(True)
+        self.queue_list.setAcceptDrops(True)
+        self.queue_list.setDropIndicatorShown(True)
+        self.queue_list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.queue_list.setToolTip("勾选要连续跑的项目；按住条目拖动可调整顺序")
+        self.queue_list.itemChanged.connect(self._on_queue_item_changed)
+        qlay.addWidget(self.queue_list)
+        root.addWidget(queue_frame)
+
+        self.queue_running = False
+        self._queue_indices = []
+        self._queue_pos = 0
+        self._queue_loading = False
+        self._queue_abort = False
 
         self.apply_style()
 
@@ -1113,6 +1163,7 @@ class MainWindow(QMainWindow):
         self.update_output_display()
         self.update_lora_label()
         self.update_stats_label()
+        self.refresh_queue_list()
 
     # ---------------- LoRA 选择 ----------------
     def _current_project_name(self):
@@ -1180,6 +1231,7 @@ class MainWindow(QMainWindow):
             save_lora_notes({k: v for k, v in merged.items() if v})
             self.update_lora_label()
             self.save_config()
+            self.refresh_queue_list()
 
     def update_lora_label(self):
         try:
@@ -1210,6 +1262,7 @@ class MainWindow(QMainWindow):
         self.cfg["profiles"][idx]["loras"] = []
         self.update_lora_label()
         self.save_config()
+        self.refresh_queue_list()
 
     def update_stats_label(self):
         try:
@@ -1286,6 +1339,7 @@ class MainWindow(QMainWindow):
         self.update_output_display()
         self.update_lora_label()
         self.save_config()
+        self.refresh_queue_list()
 
     def browse_output(self):
         start = self.cfg.get("custom_output_dir") or self.edit_out.text() or ""
@@ -1369,6 +1423,7 @@ class MainWindow(QMainWindow):
         self.load_char()
         self.update_lora_label()
         self.save_config()
+        self.refresh_queue_list()
 
     def load_char(self, idx=None):
         for c in self.cards:
@@ -1410,6 +1465,7 @@ class MainWindow(QMainWindow):
         self.chars[:] = [{"name": "人物1", "prompt": "", "negative": "", "count": 4}]
         self.load_char()
         self.save_config()
+        self.refresh_queue_list()
         self.append_log("已清空当前项目的人物")
 
     def add_prompt(self):
@@ -1419,6 +1475,7 @@ class MainWindow(QMainWindow):
                            "prompt": "", "negative": "", "count": 4})
         self.load_char()
         self.save_config()
+        self.refresh_queue_list()
 
     def rename_prompt(self, index):
         self.save_ui()
@@ -1458,6 +1515,7 @@ class MainWindow(QMainWindow):
         self.refresh_combo()
         self.update_lora_label()
         self.save_config()
+        self.refresh_queue_list()
         self.append_log("项目已改名：%s → %s" % (cur, name))
 
     def remove_prompt(self, index):
@@ -1468,6 +1526,7 @@ class MainWindow(QMainWindow):
         del self.chars[index]
         self.load_char()
         self.save_config()
+        self.refresh_queue_list()
 
     def add_char(self):
         # 「＋项目」：新建一个项目，项目内独立跑，不会串到别的项目
@@ -1490,6 +1549,7 @@ class MainWindow(QMainWindow):
         self.load_char()
         self.update_lora_label()
         self.save_config()
+        self.refresh_queue_list()
 
     def remove_char(self):
         if len(self.projects) <= 1:
@@ -1511,6 +1571,7 @@ class MainWindow(QMainWindow):
         self.load_char()
         self.update_lora_label()
         self.save_config()
+        self.refresh_queue_list()
 
     def clear_project_progress(self, prof_name, proj_name):
         try:
@@ -1640,6 +1701,217 @@ class MainWindow(QMainWindow):
             project_index + 1, self.projects[project_index]["name"], char_index + 1))
         return True
 
+    # ---------------- 项目队列 ----------------
+    def _queue_lora_text(self, project_name):
+        try:
+            prof = self.cfg["profiles"][int(self.model_combo.currentIndex())]
+            store = prof.get("project_loras") or {}
+            loras = store.get(project_name)
+            if loras is None and project_name == self._current_project_name():
+                loras = prof.get("loras") or []
+            names = []
+            for l in (loras or []):
+                n = str(l.get("name") or "")
+                if n.lower().endswith(".safetensors"):
+                    n = n[:-len(".safetensors")]
+                names.append(n)
+            return "、".join(names) if names else "无"
+        except Exception:
+            return "无"
+
+    def _project_job_count(self, proj):
+        try:
+            return sum(max(1, int(c.get("count", 1)))
+                       for c in proj.get("characters", []) if (c.get("prompt") or "").strip())
+        except Exception:
+            return 0
+
+    def refresh_queue_list(self):
+        if getattr(self, "queue_running", False):
+            return
+        old_order = []
+        old_checked = set()
+        for i in range(self.queue_list.count()):
+            it = self.queue_list.item(i)
+            name = it.data(Qt.UserRole)
+            if name:
+                old_order.append(name)
+                if it.checkState() == Qt.Checked:
+                    old_checked.add(name)
+        first = not old_order
+        names = [str(p.get("name") or "") for p in self.projects]
+        order = [n for n in old_order if n in names]
+        for n in names:
+            if n not in order:
+                order.append(n)
+        if first:
+            old_checked = {self._current_project_name()}
+        self._queue_loading = True
+        self.queue_list.blockSignals(True)
+        self.queue_list.clear()
+        for name in order:
+            try:
+                idx = names.index(name)
+            except ValueError:
+                continue
+            proj = self.projects[idx]
+            active = sum(1 for c in proj.get("characters", []) if (c.get("prompt") or "").strip())
+            jobs = self._project_job_count(proj)
+            lora = self._queue_lora_text(name)
+            text = "[%02d] %s  ·  %d人/%d张  ·  LoRA: %s" % (idx + 1, name, active, jobs, lora)
+            it = QListWidgetItem(text)
+            it.setData(Qt.UserRole, name)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled)
+            it.setCheckState(Qt.Checked if name in old_checked else Qt.Unchecked)
+            it.setToolTip(text + "\n按住条目拖动可调整顺序；勾选后点“开始队列”")
+            self.queue_list.addItem(it)
+        self.queue_list.blockSignals(False)
+        self._queue_loading = False
+        self._update_queue_summary()
+
+    def _on_queue_item_changed(self, item):
+        if getattr(self, "_queue_loading", False) or getattr(self, "queue_running", False):
+            return
+        self._update_queue_summary()
+
+    def _selected_queue_projects(self):
+        names = [str(p.get("name") or "") for p in self.projects]
+        out = []
+        for i in range(self.queue_list.count()):
+            it = self.queue_list.item(i)
+            if it.checkState() != Qt.Checked:
+                continue
+            name = it.data(Qt.UserRole)
+            if name in names:
+                out.append(names.index(name))
+        return out
+
+    def _update_queue_summary(self):
+        if getattr(self, "queue_running", False):
+            return
+        sel = self._selected_queue_projects()
+        jobs = sum(self._project_job_count(self.projects[i]) for i in sel)
+        if sel:
+            self.lbl_queue_status.setText("已选 %d 个项目 / %d 张" % (len(sel), jobs))
+        else:
+            self.lbl_queue_status.setText("未选择项目")
+
+    def queue_select_all(self):
+        if getattr(self, "queue_running", False):
+            return
+        self.queue_list.blockSignals(True)
+        for i in range(self.queue_list.count()):
+            self.queue_list.item(i).setCheckState(Qt.Checked)
+        self.queue_list.blockSignals(False)
+        self._update_queue_summary()
+
+    def queue_select_none(self):
+        if getattr(self, "queue_running", False):
+            return
+        self.queue_list.blockSignals(True)
+        for i in range(self.queue_list.count()):
+            self.queue_list.item(i).setCheckState(Qt.Unchecked)
+        self.queue_list.blockSignals(False)
+        self._update_queue_summary()
+
+    def start_queue(self):
+        if self.queue_running:
+            return
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(self, "提示", "当前正在生成，先停止再开队列。")
+            return
+        indices = self._selected_queue_projects()
+        if not indices:
+            QMessageBox.information(self, "项目队列", "请先勾选至少一个项目。")
+            return
+        valid = []
+        skipped = []
+        for idx in indices:
+            proj = self.projects[idx]
+            if self._project_job_count(proj) > 0:
+                valid.append(idx)
+            else:
+                skipped.append(proj.get("name") or "?")
+        if not valid:
+            QMessageBox.information(self, "项目队列", "选中的项目里没有可生成的提示词。")
+            return
+        self._queue_indices = valid
+        self._queue_pos = 0
+        self.queue_running = True
+        self._queue_abort = False
+        self.btn_queue_start.setEnabled(False)
+        self.btn_queue_stop.setEnabled(True)
+        self.btn_queue_all.setEnabled(False)
+        self.btn_queue_clear.setEnabled(False)
+        self.queue_list.setEnabled(False)
+        self.combo.setEnabled(False)
+        self.btn_start.setEnabled(False)
+        self.append_log("—— 项目队列开始：%d 个项目%s ——" % (
+            len(valid), ("；跳过空项目：" + "、".join(skipped)) if skipped else ""))
+        self._start_next_queue_project()
+
+    def _start_next_queue_project(self):
+        if not self.queue_running:
+            return
+        if self._queue_pos >= len(self._queue_indices):
+            self._finish_queue(True)
+            return
+        idx = self._queue_indices[self._queue_pos]
+        self._queue_pos += 1
+        if not (0 <= idx < len(self.projects)):
+            self._finish_queue(False)
+            return
+        try:
+            self._store_current_project_lora()
+            self.save_ui()
+            self.pidx = idx
+            self.cfg["project"] = idx
+            self.combo.blockSignals(True)
+            self.combo.setCurrentIndex(idx)
+            self.combo.blockSignals(False)
+            self.chars = self.projects[idx]["characters"]
+            self._load_project_lora(int(self.model_combo.currentIndex()))
+            self.load_char()
+            self.update_lora_label()
+            self.save_config()
+        except Exception as e:
+            self.append_log("[队列] 切换项目失败：%s" % e)
+            self._finish_queue(False)
+            return
+        pname = self.projects[idx]["name"]
+        self.lbl_queue_status.setText("队列运行中 %d/%d" % (self._queue_pos, len(self._queue_indices)))
+        self.append_log("—— 队列 %d/%d：项目 [%02d] %s ——" % (
+            self._queue_pos, len(self._queue_indices), idx + 1, pname))
+        if not self.start_run():
+            self._finish_queue(False)
+
+    def _finish_queue(self, ok):
+        self.queue_running = False
+        self._queue_abort = False
+        self._queue_indices = []
+        self._queue_pos = 0
+        self.btn_queue_start.setEnabled(True)
+        self.btn_queue_stop.setEnabled(False)
+        self.btn_queue_all.setEnabled(True)
+        self.btn_queue_clear.setEnabled(True)
+        self.queue_list.setEnabled(True)
+        self.combo.setEnabled(True)
+        self.btn_start.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self.btn_force_stop.setEnabled(False)
+        self.lbl_queue_status.setText("队列完成" if ok else "队列已停止")
+        self.append_log("—— 项目队列%s ——" % ("完成" if ok else "已停止"))
+
+    def stop_queue(self):
+        if not self.queue_running:
+            return
+        self._queue_abort = True
+        if self.worker and self.worker.isRunning():
+            self.stop_run()
+        else:
+            self.queue_running = False
+            self._finish_queue(False)
+
     # ---------------- 运行 ----------------
     def append_log(self, text):
         self.log_edit.appendPlainText(text)
@@ -1699,7 +1971,7 @@ class MainWindow(QMainWindow):
 
         if not jobs:
             QMessageBox.warning(self, "提示", "没有可生成的内容：请至少填一条正面提示词。")
-            return
+            return False
 
         # 先确认 ComfyUI 在不在；不在就自动启动
         if not self.ensure_comfyui(cfg, prof):
@@ -1707,7 +1979,7 @@ class MainWindow(QMainWindow):
                                 "自动启动 ComfyUI 失败。\n"
                                 "请手动启动：C盘版双击 启动ComfyUI.lnk（8188），\n"
                                 "E盘版双击 E:\\createpicture 里的 启动ComfyUI.lnk（8189）。")
-            return
+            return False
 
         # LoRA：按当前环境校验，缺失的跳过
         loras_sel = []
@@ -1747,6 +2019,7 @@ class MainWindow(QMainWindow):
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(True)
         self.btn_force_stop.setEnabled(True)
+        self.btn_queue_start.setEnabled(False)
         self.progress.setRange(0, len(jobs))
         self.progress.setValue(0)
         self.lbl_status.setText("生成中 0/%d" % len(jobs))
@@ -1762,6 +2035,7 @@ class MainWindow(QMainWindow):
         self.worker.sig_progress.connect(self.on_progress)
         self.worker.sig_done.connect(self.on_generated)
         self.worker.start()
+        return True
 
     def on_progress(self, idx, total):
         self.progress.setValue(idx)
@@ -1780,6 +2054,12 @@ class MainWindow(QMainWindow):
         self.append_log("—— 生成结束，新生成 %d 张 ——" % len(files))
         self.btn_stop.setEnabled(False)
         self.btn_force_stop.setEnabled(False)
+        if getattr(self, "_queue_abort", False):
+            self._finish_queue(False)
+            return
+        if getattr(self, "queue_running", False) and not completed:
+            self._finish_queue(False)
+            return
 
         if completed and self.chk_upload.isChecked() and files:
             self.lbl_status.setText("上传中...")
@@ -1790,12 +2070,23 @@ class MainWindow(QMainWindow):
         else:
             if completed and self.chk_upload.isChecked() and not files:
                 self.append_log("本次没有新生成的图，跳过上传。")
-            self.btn_start.setEnabled(True)
+            if getattr(self, "queue_running", False):
+                QTimer.singleShot(80, self._start_next_queue_project)
+            else:
+                self.btn_start.setEnabled(True)
+                self.btn_queue_start.setEnabled(True)
 
     def on_upload_done(self, ok):
         self.lbl_status.setText("全部完成" if ok else "上传未完成")
         self.append_log("—— 上传%s ——" % ("完成" if ok else "未完成（图片已保留或复制到「待上传」）"))
+        if getattr(self, "queue_running", False):
+            if ok:
+                QTimer.singleShot(80, self._start_next_queue_project)
+            else:
+                self._finish_queue(False)
+            return
         self.btn_start.setEnabled(True)
+        self.btn_queue_start.setEnabled(True)
 
     def _abort_comfy(self, server):
         try:
@@ -1808,6 +2099,12 @@ class MainWindow(QMainWindow):
             pass
 
     def stop_run(self):
+        if getattr(self, "queue_running", False):
+            self.queue_running = False
+            self._queue_abort = True
+            self.btn_queue_stop.setEnabled(False)
+            self.btn_queue_start.setEnabled(False)
+            self.append_log("项目队列停止中（当前任务一并中断，完成后恢复按钮）...")
         self.stop_event.set()
         self.append_log("请求停止：中断当前任务并清空队列（保留断点进度）...")
         server = getattr(self, "_server", self.cfg["server"]).rstrip("/")
@@ -1825,6 +2122,12 @@ class MainWindow(QMainWindow):
             return
         if not (worker and worker.isRunning()):
             return
+        if getattr(self, "queue_running", False):
+            self.queue_running = False
+            self._queue_abort = True
+            self.btn_queue_stop.setEnabled(False)
+            self.btn_queue_start.setEnabled(False)
+            self.append_log("项目队列停止中（当前项目任务中断，完成后恢复按钮）...")
         self._force_clear = (getattr(self, "_run_profile", ""), getattr(self, "_run_project", ""))
         self.stop_event.set()
         self.append_log("彻底停止：中断当前任务、清空队列；完成后清除本项目断点...")
