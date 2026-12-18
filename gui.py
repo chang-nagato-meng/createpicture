@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFrame, QHBoxLayout, QFileDialog, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QScrollArea, QSpinBox, QSplitter, QVBoxLayout, QWidget,
+    QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
 if getattr(sys, "frozen", False):
@@ -921,11 +921,80 @@ class UploadWorker(QThread):
             self.sig_done.emit(False)
 
 
+class ProjectQueueWindow(QDialog):
+    """Standalone, resizable project queue window that can sit beside the main window."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("项目队列")
+        self.resize(520, 700)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint)
+        self.setSizeGripEnabled(True)
+        self.setStyleSheet(
+            "QDialog { background: #f6f6f6; } QLabel#hint { color: #555; }"
+            "QFrame#queueBox { border: 1px solid #d8d8d8; border-radius: 8px; background: #fafafa; }")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
+        hint = QLabel("勾选项目 → 拖动调整顺序 → 开始队列。\n"
+                      "开始后自动切换项目，并加载该项目在当前环境里记住的 LoRA；停止/彻底停止也会停队列。")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        box = QFrame()
+        box.setObjectName("queueBox")
+        qlay = QVBoxLayout(box)
+        qlay.setContentsMargins(8, 6, 8, 6)
+        qlay.setSpacing(5)
+        qhead = QHBoxLayout()
+        self.lbl_queue_status = QLabel("未开始")
+        self.lbl_queue_status.setStyleSheet("color: #666;")
+        qhead.addWidget(self.lbl_queue_status, 1)
+        self.btn_queue_all = QPushButton("全选")
+        self.btn_queue_all.setObjectName("small")
+        self.btn_queue_all.clicked.connect(win.queue_select_all)
+        qhead.addWidget(self.btn_queue_all)
+        self.btn_queue_clear = QPushButton("清空")
+        self.btn_queue_clear.setObjectName("small")
+        self.btn_queue_clear.clicked.connect(win.queue_select_none)
+        qhead.addWidget(self.btn_queue_clear)
+        self.btn_queue_start = QPushButton("开始队列")
+        self.btn_queue_start.setObjectName("primary")
+        self.btn_queue_start.clicked.connect(win.start_queue)
+        qhead.addWidget(self.btn_queue_start)
+        self.btn_queue_stop = QPushButton("停止队列")
+        self.btn_queue_stop.setEnabled(False)
+        self.btn_queue_stop.clicked.connect(win.stop_queue)
+        qhead.addWidget(self.btn_queue_stop)
+        qlay.addLayout(qhead)
+
+        self.queue_list = QListWidget()
+        self.queue_list.setMinimumHeight(120)
+        self.queue_list.setDragDropMode(QAbstractItemView.InternalMove)
+        self.queue_list.setDefaultDropAction(Qt.MoveAction)
+        self.queue_list.setDragEnabled(True)
+        self.queue_list.setAcceptDrops(True)
+        self.queue_list.setDropIndicatorShown(True)
+        self.queue_list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.queue_list.setTextElideMode(Qt.ElideRight)
+        self.queue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.queue_list.setToolTip("勾选要连续跑的项目；按住条目拖动可调整顺序")
+        self.queue_list.itemChanged.connect(win._on_queue_item_changed)
+        qlay.addWidget(self.queue_list, 1)
+        lay.addWidget(box, 1)
+        tip = QLabel("提示：本窗口可独立拖动/调整大小，放在主窗口旁边使用；运行日志在主窗口。")
+        tip.setObjectName("hint")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("批量生图")
-        self.resize(1020, 900)
+        self.resize(1020, 800)
         self.cfg = load_base_config()
         self.projects = self.cfg["projects"]
         self.pidx = int(self.cfg["project"])
@@ -979,6 +1048,10 @@ class MainWindow(QMainWindow):
         self.sp_cfg.setValue(float(self.cfg["cfg"])); self.sp_cfg.setFixedWidth(70)
         top.addWidget(self.sp_cfg)
         top.addStretch(1)
+        self.btn_queue_window = QPushButton("项目队列")
+        self.btn_queue_window.setToolTip("打开项目队列窗口（可放在主窗口旁边，独立调整大小）")
+        self.btn_queue_window.clicked.connect(self.open_queue_window)
+        top.addWidget(self.btn_queue_window)
         self.btn_post = QPushButton("超分")
         self.btn_post.setCheckable(True)
         self.btn_post.setToolTip("打开/关闭 图片超分 / AI 分类窗口")
@@ -1098,65 +1171,11 @@ class MainWindow(QMainWindow):
         run_row.addWidget(self.lbl_status)
         root.addLayout(run_row)
 
-        self.bottom_split = QSplitter(Qt.Vertical)
-        self.bottom_split.setHandleWidth(7)
-        self.bottom_split.setToolTip("拖动中间分隔条，调整运行日志和项目队列的高度")
-        self.bottom_split.setStyleSheet(
-            "QSplitter::handle { background: #d0d0d0; } QSplitter::handle:hover { background: #8ab4f8; }")
         self.log_edit = QPlainTextEdit()
         self.log_edit.setReadOnly(True)
-        self.log_edit.setMinimumHeight(70)
+        self.log_edit.setFixedHeight(150)
         self.log_edit.setPlaceholderText("运行日志...")
-        self.bottom_split.addWidget(self.log_edit)
-
-        # ---------------- 底部：项目队列 ----------------
-        queue_frame = QFrame()
-        queue_frame.setObjectName("queueBox")
-        queue_frame.setMinimumHeight(120)
-        queue_frame.setStyleSheet(
-            "QFrame#queueBox { border: 1px solid #d8d8d8; border-radius: 6px; background: #fafafa; }")
-        qlay = QVBoxLayout(queue_frame)
-        qlay.setContentsMargins(8, 6, 8, 6)
-        qlay.setSpacing(4)
-        qhead = QHBoxLayout()
-        qhead.addWidget(QLabel("项目队列（按顺序连续跑；拖拽调整顺序）"))
-        self.lbl_queue_status = QLabel("未开始")
-        self.lbl_queue_status.setStyleSheet("color: #666;")
-        qhead.addWidget(self.lbl_queue_status)
-        qhead.addStretch(1)
-        self.btn_queue_all = QPushButton("全选")
-        self.btn_queue_all.setObjectName("small")
-        self.btn_queue_all.clicked.connect(self.queue_select_all)
-        qhead.addWidget(self.btn_queue_all)
-        self.btn_queue_clear = QPushButton("清空")
-        self.btn_queue_clear.setObjectName("small")
-        self.btn_queue_clear.clicked.connect(self.queue_select_none)
-        qhead.addWidget(self.btn_queue_clear)
-        self.btn_queue_start = QPushButton("开始队列")
-        self.btn_queue_start.setObjectName("primary")
-        self.btn_queue_start.clicked.connect(self.start_queue)
-        qhead.addWidget(self.btn_queue_start)
-        self.btn_queue_stop = QPushButton("停止队列")
-        self.btn_queue_stop.setEnabled(False)
-        self.btn_queue_stop.clicked.connect(self.stop_queue)
-        qhead.addWidget(self.btn_queue_stop)
-        qlay.addLayout(qhead)
-        self.queue_list = QListWidget()
-        self.queue_list.setMinimumHeight(90)
-        self.queue_list.setDragDropMode(QAbstractItemView.InternalMove)
-        self.queue_list.setDefaultDropAction(Qt.MoveAction)
-        self.queue_list.setDragEnabled(True)
-        self.queue_list.setAcceptDrops(True)
-        self.queue_list.setDropIndicatorShown(True)
-        self.queue_list.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.queue_list.setToolTip("勾选要连续跑的项目；按住条目拖动可调整顺序")
-        self.queue_list.itemChanged.connect(self._on_queue_item_changed)
-        qlay.addWidget(self.queue_list, 1)
-        self.bottom_split.addWidget(queue_frame)
-        self.bottom_split.setStretchFactor(0, 1)
-        self.bottom_split.setStretchFactor(1, 1)
-        self.bottom_split.setSizes([130, 240])
-        root.addWidget(self.bottom_split)
+        root.addWidget(self.log_edit)
 
         self.queue_running = False
         self._queue_indices = []
@@ -1173,6 +1192,13 @@ class MainWindow(QMainWindow):
         self.update_output_display()
         self.update_lora_label()
         self.update_stats_label()
+        self.queue_win = ProjectQueueWindow(self)
+        self.queue_list = self.queue_win.queue_list
+        self.lbl_queue_status = self.queue_win.lbl_queue_status
+        self.btn_queue_all = self.queue_win.btn_queue_all
+        self.btn_queue_clear = self.queue_win.btn_queue_clear
+        self.btn_queue_start = self.queue_win.btn_queue_start
+        self.btn_queue_stop = self.queue_win.btn_queue_stop
         self.refresh_queue_list()
 
     # ---------------- LoRA 选择 ----------------
@@ -1681,6 +1707,28 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, "查图", "打开查图窗口失败：\n%s" % e)
 
+    def open_queue_window(self):
+        w = getattr(self, "queue_win", None)
+        if w is None:
+            return
+        try:
+            if not w.isVisible():
+                w.show()
+                scr = self.screen().availableGeometry() if self.screen() else None
+                if scr is not None:
+                    fg = self.frameGeometry()
+                    ww, wh = w.width(), w.height()
+                    x = fg.right() + 12
+                    y = fg.top()
+                    if x + ww > scr.right():
+                        x = max(scr.left(), scr.right() - ww - 4)
+                    y = max(scr.top(), min(y, scr.bottom() - wh - 4))
+                    w.move(x, y)
+            w.raise_()
+            w.activateWindow()
+        except Exception as e:
+            self.append_log("[队列窗口] %s" % e)
+
     def jump_to_character(self, project_index, char_index):
         if self.worker and self.worker.isRunning():
             QMessageBox.information(self, "提示", "生成中不能跳转人物，请先停止。")
@@ -2173,6 +2221,7 @@ def main():
     app.setFont(QFont("Microsoft YaHei UI", 10))
     win = MainWindow()
     win.show()
+    QTimer.singleShot(200, win.open_queue_window)
     if "--smoke" in sys.argv:
         QTimer.singleShot(1500, app.quit)
     return app.exec()
