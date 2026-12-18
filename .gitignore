@@ -9,6 +9,7 @@ __pycache__/
 *.lnk
 *.7z
 *.zip
+*.bak*
 
 # 用户隐私 / 本地状态（不进 Git）
 配置.json

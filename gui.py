@@ -11,6 +11,7 @@ import copy
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -591,6 +592,34 @@ class LoraDialog(QDialog):
         return {n: note.text().strip() for n, cb, sp, note, thumb in self.rows}
 
 
+def output_file_name(project_no, charname, seq):
+    base = auto_gen.safe_name(charname or "人物")
+    return "%02d_%s_%03d.png" % (project_no, base, seq)
+
+
+def next_output_seq(target_out, project_no, charname):
+    base = auto_gen.safe_name(charname or "人物")
+    pat = re.compile(r"^%02d_%s_(\d+)\.png$" % (project_no, re.escape(base)))
+    mx = 0
+    try:
+        for n in os.listdir(target_out):
+            m = pat.match(n)
+            if m:
+                mx = max(mx, int(m.group(1)))
+    except Exception:
+        pass
+    return mx + 1
+
+
+def alloc_output_path(target_out, project_no, charname, seq):
+    base = auto_gen.safe_name(charname or "人物")
+    while True:
+        p = os.path.join(target_out, "%02d_%s_%03d.png" % (project_no, base, seq))
+        if not os.path.exists(p):
+            return p, seq + 1
+        seq += 1
+
+
 class GenerateWorker(QThread):
     sig_log = Signal(str)
     sig_progress = Signal(int, int)
@@ -624,7 +653,12 @@ class GenerateWorker(QThread):
         done = self.state.setdefault("done", {})
         new_files = []
         completed = True
-        same_dir = os.path.normcase(os.path.abspath(self.comfy_out)) == os.path.normcase(os.path.abspath(self.target_out))
+        project_no = int(cfg.get("project", 0)) + 1
+        seq_map = {}
+        for j in self.jobs:
+            sk = (j["pi"], j.get("charname") or ("人物%d" % j["pi"]))
+            if sk not in seq_map:
+                seq_map[sk] = next_output_seq(self.target_out, project_no, sk[1])
 
         for idx, j in enumerate(self.jobs, 1):
             if self.stop.is_set():
@@ -677,20 +711,22 @@ class GenerateWorker(QThread):
                     names.append(img.get("filename", "?"))
 
             final_paths = []
+            charname = j.get("charname") or ("人物%d" % j["pi"])
+            sk = (j["pi"], charname)
+            seq = seq_map.get(sk, 1)
             for n in names:
                 src = os.path.join(self.comfy_out, n)
                 if not os.path.exists(src):
                     continue
-                if same_dir:
-                    final_paths.append(src)
-                else:
-                    try:
-                        os.makedirs(self.target_out, exist_ok=True)
-                        dst = self._unique_path(os.path.join(self.target_out, n))
+                try:
+                    os.makedirs(self.target_out, exist_ok=True)
+                    dst, seq = alloc_output_path(self.target_out, project_no, charname, seq)
+                    if os.path.normcase(os.path.abspath(src)) != os.path.normcase(os.path.abspath(dst)):
                         shutil.move(src, dst)
-                        final_paths.append(dst)
-                    except Exception as e:
-                        self.sig_log.emit("[移动] %s" % e)
+                    final_paths.append(dst)
+                except Exception as e:
+                    self.sig_log.emit("[移动] %s" % e)
+            seq_map[sk] = seq
             new_files.extend(final_paths)
             final_names = [os.path.basename(p) for p in final_paths]
 
@@ -1128,8 +1164,8 @@ class MainWindow(QMainWindow):
     def refresh_combo(self):
         self._loading = True
         self.combo.clear()
-        for pr in self.projects:
-            self.combo.addItem(pr["name"])
+        for i, pr in enumerate(self.projects, 1):
+            self.combo.addItem("[%02d] %s" % (i, pr["name"]))
         idx = max(0, min(self.pidx, self.combo.count() - 1))
         self.combo.setCurrentIndex(idx)
         self.pidx = idx
@@ -1322,6 +1358,7 @@ class MainWindow(QMainWindow):
                 jobs.append({
                     "key": "%s|%s|%d|%d" % (prof.get("name", ""), pname, i, k),
                     "char": pname, "pi": i, "k": k, "count": cnt,
+                    "charname": ch.get("name") or ("人物%d" % i),
                     "prompt": ch["prompt"].strip(), "negative": neg,
                     "prefix": "%s_%02d" % (auto_gen.safe_name(pname), i),
                 })
