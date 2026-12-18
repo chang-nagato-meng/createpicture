@@ -1581,7 +1581,8 @@ class MainWindow(QMainWindow):
             if cur is self.post_page:
                 self._ensure_post_page()
             elif cur is self.lookup_page:
-                self._ensure_lookup_page()
+                win = self._ensure_lookup_page()
+                win.refresh_filters()
             self.btn_post.blockSignals(True)
             self.btn_post.setChecked(cur is self.post_page)
             self.btn_post.blockSignals(False)
@@ -2025,6 +2026,7 @@ class MainWindow(QMainWindow):
             image_path = None
         try:
             win = self._ensure_lookup_page()
+            win.refresh_filters()
             if isinstance(image_path, str) and image_path:
                 win.inspect_path(image_path)
                 win.tabs.setCurrentIndex(0)

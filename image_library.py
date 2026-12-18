@@ -448,7 +448,8 @@ def _lora_set_matches(recorded_names, query_tokens, exact):
 
 
 def search_images(db_path=None, prompt="", exact_prompt=False, lora_text="", exact_loras=False,
-                  seed="", project="", character="", model="", limit=300, prefer_upscaled=True):
+                  seed="", project="", character="", model="", limit=300, prefer_upscaled=True,
+                  sort="mtime_desc"):
     """Search indexed images. Prompt matching is case-insensitive/whitespace-normalized.
 
     prefer_upscaled=True hides an original row when a live upscaled derivative exists.
@@ -486,7 +487,12 @@ def search_images(db_path=None, prompt="", exact_prompt=False, lora_text="", exa
     sql = "SELECT * FROM images"
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY mtime DESC, id DESC"
+    if sort == "mtime_asc":
+        sql += " ORDER BY mtime ASC, id ASC"
+    elif sort == "filename_asc":
+        sql += " ORDER BY filename COLLATE NOCASE ASC, id ASC"
+    else:
+        sql += " ORDER BY mtime DESC, id DESC"
     con = _connect(db_path)
     try:
         ensure_schema(con)

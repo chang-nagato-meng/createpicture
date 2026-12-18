@@ -2,6 +2,7 @@
 """查图 / 图库 UI: drag an image to inspect it, or search the SQLite image index."""
 import os
 import sys
+import time
 
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if _APP_DIR not in sys.path:
@@ -488,7 +489,7 @@ class ImageLookupDialog(QDialog):
 
         r4 = QHBoxLayout()
         self.btn_search = QPushButton("搜索")
-        self.btn_search.setToolTip("至少填写一个条件后才能搜索（避免无条件拉 500 条卡住界面）")
+        self.btn_search.setToolTip("不填条件时列出最新 500 张；可填条件缩小范围并按时间排序")
         self.btn_search.clicked.connect(self.run_search)
         r4.addWidget(self.btn_search)
         self.btn_clear = QPushButton("清空条件")
@@ -498,6 +499,13 @@ class ImageLookupDialog(QDialog):
         self.btn_refresh.setToolTip("扫描当前配置相关的图片目录，按内容去重后重建 SQLite 索引")
         self.btn_refresh.clicked.connect(self.refresh_index)
         r4.addWidget(self.btn_refresh)
+        r4.addWidget(QLabel("排序："))
+        self.cmb_sort = QComboBox()
+        self.cmb_sort.addItem("时间：最新在前", "mtime_desc")
+        self.cmb_sort.addItem("时间：最早在前", "mtime_asc")
+        self.cmb_sort.addItem("文件名：A→Z", "filename_asc")
+        self.cmb_sort.currentIndexChanged.connect(lambda *_: self.run_search())
+        r4.addWidget(self.cmb_sort)
         self.lbl_index = QLabel("索引加载中...")
         self.lbl_index.setObjectName("idxinfo")
         r4.addWidget(self.lbl_index)
@@ -507,19 +515,19 @@ class ImageLookupDialog(QDialog):
         self.lbl_results = QLabel("")
         lay.addWidget(self.lbl_results)
 
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["图片", "项目 / 人物", "Seed", "LoRA", "模型", "Prompt（摘要）"])
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(["图片", "项目 / 人物", "Seed", "时间", "LoRA", "模型", "Prompt（摘要）"])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setAlternatingRowColors(True)
+        self.table.setWordWrap(False)
         self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        # Fixed interactive widths: avoid ResizeToContents recalculating 500 rows on every fill.
+        for col, width in ((0, 210), (1, 190), (2, 105), (3, 140), (4, 240), (5, 210)):
+            self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.Interactive)
+            self.table.setColumnWidth(col, width)
+        self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.Stretch)
         self.table.setAcceptDrops(False)
         self.table.doubleClicked.connect(self._view_selected)
         lay.addWidget(self.table, 1)
@@ -566,28 +574,86 @@ class ImageLookupDialog(QDialog):
 
     def _fill_filters(self):
         vals = image_library.distinct_values(self.db_path)
-        for combo, key in ((self.cmb_project, "projects"), (self.cmb_char, "chars"), (self.cmb_model, "models")):
+        cfg = self._cfg()
+        # Projects: include every current project, even if it has no indexed image yet.
+        project_items = []
+        seen_projects = set()
+        for i, p in enumerate(cfg.get("projects", [])):
+            name = str(p.get("name") or "").strip()
+            if name and name not in seen_projects:
+                seen_projects.add(name)
+                project_items.append((i + 1, name))
+        current_names = {str(p.get("name") or "").strip() for p in cfg.get("projects", [])}
+        for item in vals.get("projects", []):
+            if isinstance(item, dict):
+                name = str(item.get("name") or "").strip()
+                idx = item.get("index")
+            else:
+                name = str(item).strip()
+                idx = None
+            if not name or (current_names and name not in current_names):
+                continue
+            if name not in seen_projects:
+                seen_projects.add(name)
+                project_items.append((idx if isinstance(idx, int) else 999, name))
+        # Characters: union of current config characters and indexed characters.
+        char_items = []
+        for p in cfg.get("projects", []):
+            for ch in p.get("characters", []):
+                name = str(ch.get("name") or "").strip()
+                if name and name not in char_items:
+                    char_items.append(name)
+        for v in vals.get("chars", []):
+            name = str(v).strip()
+            if name and name not in char_items:
+                char_items.append(name)
+        # Models: indexed models + current profile checkpoints.
+        model_items = [str(v) for v in vals.get("models", []) if str(v).strip()]
+        for prof in cfg.get("profiles", []):
+            ck = str(prof.get("checkpoint") or "").strip()
+            if ck and ck not in model_items:
+                model_items.append(ck)
+
+        self.cmb_project.blockSignals(True)
+        self.cmb_project.clear()
+        self.cmb_project.addItem("任意")
+        for idx, name in project_items:
+            self.cmb_project.addItem(("[%02d] " % idx if isinstance(idx, int) else "") + name, name)
+        self.cmb_project.setCurrentIndex(0)
+        self.cmb_project.blockSignals(False)
+        for combo, items in ((self.cmb_char, char_items), (self.cmb_model, model_items)):
             combo.blockSignals(True)
             combo.clear()
             combo.addItem("任意")
-            if key == "projects":
-                current_names = {str(p.get("name") or "") for p in self._cfg().get("projects", [])}
-                for item in vals.get(key, []):
-                    if isinstance(item, dict):
-                        name = str(item.get("name") or "")
-                        idx = item.get("index")
-                        label = (("[%02d] " % idx) if isinstance(idx, int) else "") + name
-                    else:
-                        name = str(item)
-                        label = name
-                    if current_names and name not in current_names:
-                        continue
-                    combo.addItem(label, name)
-            else:
-                for v in vals.get(key, []):
-                    combo.addItem(str(v))
+            for v in items:
+                combo.addItem(str(v))
             combo.setCurrentIndex(0)
             combo.blockSignals(False)
+
+    def refresh_filters(self):
+        """Refresh project/character/model options from the latest config + index, keeping selection."""
+        try:
+            p_data = self.cmb_project.currentData() or ""
+            p_text = self.cmb_project.currentText().strip()
+            c_text = self._combo_value(self.cmb_char)
+            m_text = self._combo_value(self.cmb_model)
+            self._fill_filters()
+            for i in range(self.cmb_project.count()):
+                if self.cmb_project.itemData(i) == p_data:
+                    self.cmb_project.setCurrentIndex(i)
+                    break
+            else:
+                if p_text and p_text != "任意":
+                    j = self.cmb_project.findText(p_text)
+                    if j >= 0:
+                        self.cmb_project.setCurrentIndex(j)
+            for combo, val in ((self.cmb_char, c_text), (self.cmb_model, m_text)):
+                if val:
+                    j = combo.findText(val)
+                    if j >= 0:
+                        combo.setCurrentIndex(j)
+        except Exception:
+            pass
 
     def _reload_index_and_filters(self):
         if not os.path.exists(self.db_path):
@@ -604,7 +670,8 @@ class ImageLookupDialog(QDialog):
 
     def _update_search_actions(self, *args):
         try:
-            self.btn_search.setEnabled(self._has_search_criteria())
+            # Empty conditions are allowed (lists all, time-sorted); keep search available.
+            self.btn_search.setEnabled(True)
         except Exception:
             pass
 
@@ -640,14 +707,10 @@ class ImageLookupDialog(QDialog):
             QApplication.restoreOverrideCursor()
         self.btn_refresh.setEnabled(True)
         self._reload_index_and_filters()
-        if self._has_search_criteria():
-            self.run_search()
-        else:
-            self._clear_results()
-            self._update_search_actions()
-        self.lbl_results.setText("索引完成：扫描 %d 个文件，去重后 %d 张，重复 %d 个，用时 %.1fs" % (
+        self.run_search()
+        self.lbl_results.setText("索引完成：扫描 %d 个文件，去重后 %d 张，重复 %d 个，用时 %.1fs ｜ %s" % (
             stats.get("total_files", 0), stats.get("unique_images", 0),
-            stats.get("duplicates", 0), stats.get("elapsed", 0)))
+            stats.get("duplicates", 0), stats.get("elapsed", 0), self.lbl_results.text()))
 
     def _combo_value(self, combo):
         if combo is getattr(self, "cmb_project", None):
@@ -659,14 +722,12 @@ class ImageLookupDialog(QDialog):
 
     def run_search(self):
         self._update_search_actions()
-        if not self._has_search_criteria():
-            self._clear_results()
-            self.lbl_results.setText("请先填写至少一个搜索条件（Prompt / LoRA / Seed / 项目 / 人物 / 模型）")
-            return
         seed_text = self.ed_seed.text().strip()
         if seed_text and not seed_text.isdigit():
             QMessageBox.information(self, "Seed", "Seed 需要填数字，或者留空。")
             return
+        has_criteria = self._has_search_criteria()
+        sort_key = self.cmb_sort.currentData() if hasattr(self, "cmb_sort") else "mtime_desc"
         try:
             results = image_library.search_images(
                 db_path=self.db_path,
@@ -679,6 +740,7 @@ class ImageLookupDialog(QDialog):
                 character=self._combo_value(self.cmb_char),
                 model=self._combo_value(self.cmb_model),
                 limit=500,
+                sort=sort_key or "mtime_desc",
             )
         except Exception as e:
             QMessageBox.warning(self, "搜索失败", str(e))
@@ -699,8 +761,13 @@ class ImageLookupDialog(QDialog):
             prompt = " ".join((r.get("prompt") or "").split())
             if len(prompt) > 140:
                 prompt = prompt[:140] + "…"
+            try:
+                mtime = float(r.get("mtime") or 0)
+            except Exception:
+                mtime = 0
+            time_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)) if mtime > 0 else "—"
             vals = [r.get("filename", ""), pc, str(r.get("seed") if r.get("seed") is not None else "—"),
-                    loras, r.get("model", ""), prompt]
+                    time_text, loras, r.get("model", ""), prompt]
             for col, val in enumerate(vals):
                 item = QTableWidgetItem(str(val))
                 if col == 0:
@@ -712,8 +779,12 @@ class ImageLookupDialog(QDialog):
         self.table.setUpdatesEnabled(True)
         self.table.clearSelection()
         self._update_selection_actions()
-        self.lbl_results.setText("找到 %d 张（索引图库 %d 张；最多显示 500 张）" % (
-            len(results), image_library.index_stats(self.db_path).get("total", 0)))
+        total = image_library.index_stats(self.db_path).get("total", 0)
+        if has_criteria:
+            self.lbl_results.setText("找到 %d 张（索引图库 %d 张；最多显示 500 张）" % (len(results), total))
+        else:
+            self.lbl_results.setText("共 %d 张，显示前 %d 张（索引图库 %d 张；可按条件缩小；已按当前排序）" % (
+                total, len(results), total))
 
     def clear_search(self):
         self.ed_prompt.clear()
@@ -723,9 +794,7 @@ class ImageLookupDialog(QDialog):
         self.chk_exact_lora.setChecked(False)
         for combo in (self.cmb_project, self.cmb_char, self.cmb_model):
             combo.setCurrentIndex(0)
-        self._clear_results()
-        self._update_search_actions()
-        self.lbl_results.setText("已清空条件（至少填一个条件再搜索）")
+        self.run_search()
 
     # ---------------- single image ----------------
     def pick_image(self):
