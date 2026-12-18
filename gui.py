@@ -19,8 +19,8 @@ import threading
 import time
 import uuid
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl
-from PySide6.QtGui import QFont, QPixmap, QDesktopServices
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QMimeData
+from PySide6.QtGui import QFont, QPixmap, QDesktopServices, QDrag
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFrame, QHBoxLayout, QFileDialog, QInputDialog, QLabel, QLineEdit, QMainWindow,
@@ -379,17 +379,58 @@ def load_base_config():
     return cfg
 
 
+class CharDragHandle(QLabel):
+    """Apple Music 风格的拖动手柄，按住拖动调整人物顺序。"""
+
+    def __init__(self, card):
+        super().__init__("≡")
+        self.card = card
+        self._press_pos = None
+        self.setObjectName("dragHandle")
+        self.setToolTip("按住拖动，调整人物顺序")
+        self.setCursor(Qt.OpenHandCursor)
+        self.setFixedWidth(18)
+        self.setAlignment(Qt.AlignCenter)
+        self.setStyleSheet("color: #8a8f98; font-size: 16px; font-weight: bold;")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._press_pos = event.position().toPoint()
+            self.setCursor(Qt.ClosedHandCursor)
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._press_pos is None or not (event.buttons() & Qt.LeftButton):
+            return
+        if (event.position().toPoint() - self._press_pos).manhattanLength() < QApplication.startDragDistance():
+            return
+        drag = QDrag(self)
+        mime = QMimeData()
+        mime.setData(CARD_MIME, str(self.card.index).encode("utf-8"))
+        drag.setMimeData(mime)
+        drag.exec(Qt.MoveAction)
+        self._press_pos = None
+        self.setCursor(Qt.OpenHandCursor)
+
+    def mouseReleaseEvent(self, event):
+        self._press_pos = None
+        self.setCursor(Qt.OpenHandCursor)
+        super().mouseReleaseEvent(event)
+
+
 class PromptCard(QFrame):
     def __init__(self, win, index, data):
         super().__init__()
         self.win = win
         self.index = index
         self.setObjectName("card")
+        self.setAcceptDrops(True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(6)
 
         head = QHBoxLayout()
+        head.addWidget(CharDragHandle(self))
         self.name_label = QLabel(data.get("name") or ("人物%d" % (index + 1)))
         self.name_label.setObjectName("title")
         head.addWidget(self.name_label)
@@ -443,6 +484,34 @@ class PromptCard(QFrame):
 
     def set_name(self, name):
         self.name_label.setText(name)
+
+    def _set_drop_highlight(self, on):
+        self.setStyleSheet("QFrame#card { border: 2px solid #3b82f6; border-radius: 8px; }" if on else "")
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat(CARD_MIME):
+            event.acceptProposedAction()
+            self._set_drop_highlight(True)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasFormat(CARD_MIME):
+            event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event):
+        self._set_drop_highlight(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        self._set_drop_highlight(False)
+        if not event.mimeData().hasFormat(CARD_MIME):
+            return
+        try:
+            src = int(bytes(event.mimeData().data(CARD_MIME)).decode("utf-8"))
+        except Exception:
+            return
+        insert_index = self.index + (1 if event.position().y() > self.height() / 2 else 0)
+        self.win.move_prompt_card(src, insert_index)
+        event.acceptProposedAction()
 
 
 class LoraDialog(QDialog):
@@ -620,6 +689,28 @@ def alloc_output_path(target_out, project_no, charname, seq):
         seq += 1
 
 
+def move_generated_file(src, dst):
+    """Move/rename a freshly written ComfyUI image, retrying Windows sharing locks."""
+    same = os.path.normcase(os.path.abspath(os.path.dirname(src))) == os.path.normcase(os.path.abspath(os.path.dirname(dst)))
+    last = None
+    for _ in range(40):
+        try:
+            if same:
+                os.replace(src, dst)
+            else:
+                shutil.move(src, dst)
+            return
+        except OSError as e:
+            last = e
+            if getattr(e, "winerror", None) not in (5, 32, 33) and not isinstance(e, PermissionError):
+                raise
+            time.sleep(0.25)
+    raise last
+
+
+CARD_MIME = "application/x-prompt-card-index"
+
+
 class GenerateWorker(QThread):
     sig_log = Signal(str)
     sig_progress = Signal(int, int)
@@ -722,7 +813,7 @@ class GenerateWorker(QThread):
                     os.makedirs(self.target_out, exist_ok=True)
                     dst, seq = alloc_output_path(self.target_out, project_no, charname, seq)
                     if os.path.normcase(os.path.abspath(src)) != os.path.normcase(os.path.abspath(dst)):
-                        shutil.move(src, dst)
+                        move_generated_file(src, dst)
                     final_paths.append(dst)
                 except Exception as e:
                     self.sig_log.emit("[移动] %s" % e)
@@ -956,9 +1047,15 @@ class MainWindow(QMainWindow):
         self.btn_start.clicked.connect(self.start_run)
         run_row.addWidget(self.btn_start)
         self.btn_stop = QPushButton("停止")
+        self.btn_stop.setToolTip("中断当前任务并清空 ComfyUI 队列；保留断点进度，下次可接着跑")
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self.stop_run)
         run_row.addWidget(self.btn_stop)
+        self.btn_force_stop = QPushButton("彻底停止")
+        self.btn_force_stop.setToolTip("立即中断当前任务、清空队列，并清除当前项目断点；下次按当前提示词/LoRA 从头跑")
+        self.btn_force_stop.setEnabled(False)
+        self.btn_force_stop.clicked.connect(self.force_stop_run)
+        run_row.addWidget(self.btn_force_stop)
         self.progress = QProgressBar()
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
@@ -1310,6 +1407,94 @@ class MainWindow(QMainWindow):
         self.load_char()
         self.save_config()
 
+    def clear_project_progress(self, prof_name, proj_name):
+        try:
+            path = auto_gen.STATE_PATH
+            if not os.path.exists(path):
+                return 0
+            with open(path, "r", encoding="utf-8") as f:
+                state = json.load(f)
+            done = state.get("done", {})
+            removed = 0
+            for k in list(done.keys()):
+                parts = k.split("|")
+                if len(parts) == 4 and parts[0] == prof_name and parts[1] == proj_name:
+                    del done[k]
+                    removed += 1
+            if removed:
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(state, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, path)
+            return removed
+        except Exception as e:
+            self.append_log("[警告] 清除断点失败：%s" % e)
+            return 0
+
+    def _remap_progress_for_reorder(self, project_name, mapping):
+        try:
+            path = auto_gen.STATE_PATH
+            if not os.path.exists(path) or not mapping:
+                return 0
+            with open(path, "r", encoding="utf-8") as f:
+                state = json.load(f)
+            done = state.get("done", {})
+            new_done = {}
+            changed = 0
+            for k, v in done.items():
+                parts = k.split("|")
+                if len(parts) == 4 and parts[1] == project_name:
+                    try:
+                        old_i = int(parts[2])
+                    except Exception:
+                        old_i = None
+                    if old_i in mapping:
+                        parts[2] = str(mapping[old_i])
+                        k2 = "|".join(parts)
+                        if k2 != k:
+                            changed += 1
+                        k = k2
+                new_done[k] = v
+            if changed:
+                state["done"] = new_done
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(state, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, path)
+            return changed
+        except Exception as e:
+            self.append_log("[警告] 调整人物进度映射失败：%s" % e)
+            return 0
+
+    def move_prompt_card(self, src, insert_index):
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(self, "提示", "生成中不能调整人物顺序，请先停止。")
+            return
+        if not (0 <= src < len(self.cards)):
+            return
+        self.save_ui()
+        insert_index = max(0, min(int(insert_index), len(self.cards)))
+        if insert_index > src:
+            insert_index -= 1
+        if insert_index == src:
+            return
+        old_order = list(self.chars)
+        card = self.cards.pop(src)
+        self.cards.insert(insert_index, card)
+        self.cards_layout.removeWidget(card)
+        self.cards_layout.insertWidget(insert_index, card)
+        ch = self.chars.pop(src)
+        self.chars.insert(insert_index, ch)
+        for i, c in enumerate(self.cards):
+            c.index = i
+        new_pos = {id(c): i for i, c in enumerate(self.chars, 1)}
+        mapping = {old_i: new_pos[id(c)] for old_i, c in enumerate(old_order, 1) if id(c) in new_pos}
+        self.projects[self.pidx]["characters"] = self.chars
+        self.save_config()
+        moved = self._remap_progress_for_reorder(self.projects[self.pidx]["name"], mapping)
+        self.append_log("人物顺序已调整：位置 %d → %d%s" % (
+            src + 1, insert_index + 1, "，同步断点 %d 条" % moved if moved else ""))
+
     # ---------------- 运行 ----------------
     def append_log(self, text):
         self.log_edit.appendPlainText(text)
@@ -1348,6 +1533,9 @@ class MainWindow(QMainWindow):
         # 只跑当前选中的项目（不同项目互不干扰）
         proj = cfg["projects"][int(cfg["project"])]
         pname = proj["name"]
+        self._run_profile = prof.get("name", "")
+        self._run_project = pname
+        self._force_clear = None
         jobs = []
         for i, ch in enumerate(proj["characters"], 1):
             if not ch["prompt"].strip():
@@ -1412,6 +1600,7 @@ class MainWindow(QMainWindow):
         self.stop_event = threading.Event()
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(True)
+        self.btn_force_stop.setEnabled(True)
         self.progress.setRange(0, len(jobs))
         self.progress.setValue(0)
         self.lbl_status.setText("生成中 0/%d" % len(jobs))
@@ -1434,9 +1623,17 @@ class MainWindow(QMainWindow):
         self.update_stats_label()
 
     def on_generated(self, completed, files):
+        force_clear = getattr(self, "_force_clear", None)
+        self._force_clear = None
+        if force_clear:
+            prof_name, proj_name = force_clear
+            removed = self.clear_project_progress(prof_name, proj_name)
+            self.append_log("—— 已清除本项目断点 %d 条；下次将按当前提示词/LoRA 从头跑 ——" % removed)
+            completed = False
         self.lbl_status.setText("生成完成" if completed else "已停止")
         self.append_log("—— 生成结束，新生成 %d 张 ——" % len(files))
         self.btn_stop.setEnabled(False)
+        self.btn_force_stop.setEnabled(False)
 
         if completed and self.chk_upload.isChecked() and files:
             self.lbl_status.setText("上传中...")
@@ -1454,14 +1651,42 @@ class MainWindow(QMainWindow):
         self.append_log("—— 上传%s ——" % ("完成" if ok else "未完成（图片已保留或复制到「待上传」）"))
         self.btn_start.setEnabled(True)
 
-    def stop_run(self):
-        self.stop_event.set()
-        self.append_log("请求停止（等当前这张结束）...")
+    def _abort_comfy(self, server):
         try:
-            server = getattr(self, "_server", self.cfg["server"]).rstrip("/")
             auto_gen.post_json(server + "/interrupt", {})
         except Exception:
             pass
+        try:
+            auto_gen.post_json(server + "/queue", {"clear": True})
+        except Exception:
+            pass
+
+    def stop_run(self):
+        self.stop_event.set()
+        self.append_log("请求停止：中断当前任务并清空队列（保留断点进度）...")
+        server = getattr(self, "_server", self.cfg["server"]).rstrip("/")
+        self._abort_comfy(server)
+
+    def force_stop_run(self):
+        worker = getattr(self, "worker", None)
+        if not (worker and worker.isRunning()):
+            return
+        ret = QMessageBox.question(
+            self, "彻底停止",
+            "将立即中断当前生成、清空 ComfyUI 队列，并清除当前项目（当前环境）的断点进度（不删除已经生成的图片）。\n\n"
+            "下次点「开始生成」会重新读取当前最新的提示词和 LoRA，从头跑。\n\n确定彻底停止？")
+        if ret != QMessageBox.Yes:
+            return
+        if not (worker and worker.isRunning()):
+            return
+        self._force_clear = (getattr(self, "_run_profile", ""), getattr(self, "_run_project", ""))
+        self.stop_event.set()
+        self.append_log("彻底停止：中断当前任务、清空队列；完成后清除本项目断点...")
+        server = getattr(self, "_server", self.cfg["server"]).rstrip("/")
+        self._abort_comfy(server)
+        self.btn_stop.setEnabled(False)
+        self.btn_force_stop.setEnabled(False)
+        self.lbl_status.setText("正在彻底停止...")
 
     def closeEvent(self, event):
         self.save_config()
@@ -1477,11 +1702,8 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self.stop_event.set()
-            try:
-                server = getattr(self, "_server", self.cfg["server"]).rstrip("/")
-                auto_gen.post_json(server + "/interrupt", {})
-            except Exception:
-                pass
+            server = getattr(self, "_server", self.cfg["server"]).rstrip("/")
+            self._abort_comfy(server)
             self.worker.wait(8000)
         self.shutdown_post()
         event.accept()
