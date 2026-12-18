@@ -15,8 +15,8 @@ import tempfile
 import threading
 import time
 
-from PySide6.QtCore import Qt, QThread, Signal, QFile
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtCore import Qt, QThread, Signal, QFile, QUrl
+from PySide6.QtGui import QBrush, QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar,
@@ -237,6 +237,8 @@ class PostProcessWindow(QDialog):
             QPushButton#primary:hover { background: #2568b8; }
             QPushButton#primary:disabled { background: #9dbfe8; border-color: #9dbfe8; color: #f2f2f2; }
             QTableWidget { background: #ffffff; border: 1px solid #d9d9d9; gridline-color: #eeeeee; font-size: 13px; }
+            QTableWidget::indicator { width: 18px; height: 18px; border: 1px solid #b0b0b0; border-radius: 4px; background: #ffffff; }
+            QTableWidget::indicator:checked { background: #2ea44f; border: 1px solid #2ea44f; }
             QHeaderView::section { background: #efefef; border: 0px; padding: 4px; font-size: 13px; }
         """)
 
@@ -293,6 +295,18 @@ class PostProcessWindow(QDialog):
         self.lbl_counts = QLabel("未加载图片")
         root.addWidget(self.lbl_counts)
 
+        move = QHBoxLayout()
+        self.chk_move_bad = QCheckBox("AI 分类后把 疑似/无法判断 移到：")
+        self.chk_move_bad.setChecked(False)
+        move.addWidget(self.chk_move_bad)
+        self.edit_move_bad = QLineEdit()
+        self.edit_move_bad.setPlaceholderText("选择目标文件夹（单独存放疑似/无法判断的图）...")
+        move.addWidget(self.edit_move_bad, 1)
+        self.btn_move_bad = QPushButton("选择...")
+        self.btn_move_bad.clicked.connect(self.browse_move_bad)
+        move.addWidget(self.btn_move_bad)
+        root.addLayout(move)
+
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["选", "文件", "分类", "风险"])
         self.table.verticalHeader().setVisible(False)
@@ -309,6 +323,7 @@ class PostProcessWindow(QDialog):
         hdr.setSectionResizeMode(3, QHeaderView.Fixed)
         hdr.resizeSection(3, 60)
         self.table.itemChanged.connect(self._on_item_changed)
+        self.table.cellDoubleClicked.connect(self.on_cell_double_clicked)
         root.addWidget(self.table, 1)
 
         opt = QHBoxLayout()
@@ -380,6 +395,7 @@ class PostProcessWindow(QDialog):
             self.combo_filter, self.btn_classify, self.chk_force, self.table,
             self.sp_rounds, self.combo_denoise, self.edit_out, self.btn_out,
             self.chk_skip, self.chk_del, self.btn_start,
+            self.chk_move_bad, self.edit_move_bad, self.btn_move_bad,
         ]
 
     def _update_factor(self):
@@ -415,7 +431,13 @@ class PostProcessWindow(QDialog):
         if d:
             self.edit_out.setText(d)
 
-    def load_folder(self, folder=None):
+    def browse_move_bad(self):
+        start = self.edit_move_bad.text().strip() or self.folder or ""
+        d = QFileDialog.getExistingDirectory(self, "选择存放 疑似/无法判断 的文件夹", start)
+        if d:
+            self.edit_move_bad.setText(d)
+
+    def load_folder(self, folder=None, quiet=False):
         folder = folder if folder is not None else self.edit_dir.text().strip()
         folder = folder.strip().strip('"')
         if not folder or not os.path.isdir(folder):
@@ -450,7 +472,7 @@ class PostProcessWindow(QDialog):
             chk.setCheckState(Qt.Checked)
             self.table.setItem(i, 0, chk)
             name_item = QTableWidgetItem(os.path.basename(p))
-            name_item.setToolTip(p)
+            name_item.setToolTip("双击打开图片\n" + p)
             self.table.setItem(i, 1, name_item)
             cat_item = QTableWidgetItem("未分类")
             risk_item = QTableWidgetItem("—")
@@ -469,9 +491,9 @@ class PostProcessWindow(QDialog):
         self.combo_filter.blockSignals(False)
         self.apply_filter()
         self.lbl_status.setText("已加载 %d 张" % len(self.rows))
-        if not files:
+        if not files and not quiet:
             QMessageBox.information(self, "提示", "这个文件夹里没有图片（png/jpg/webp/bmp）。")
-        else:
+        elif files:
             self.append_log("已加载文件夹：%s（%d 张）" % (folder, len(files)))
 
     def _set_cat_cell(self, rec, cat, risk):
@@ -513,6 +535,25 @@ class PostProcessWindow(QDialog):
             visible = (f == "全部" or r["cat"] == f)
             self.table.setRowHidden(r["row"], not visible)
         self.update_counts()
+
+    @staticmethod
+    def _unique_path(path):
+        if not os.path.exists(path):
+            return path
+        base, ext = os.path.splitext(path)
+        i = 1
+        while True:
+            p = "%s_%d%s" % (base, i, ext)
+            if not os.path.exists(p):
+                return p
+            i += 1
+
+    def on_cell_double_clicked(self, row, column):
+        if row < 0 or row >= len(self.rows) or column == 0:
+            return
+        path = self.rows[row]["path"]
+        if os.path.isfile(path):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     def update_counts(self):
         sel = sum(1 for r in self.rows if r["check_item"].checkState() == Qt.Checked)
@@ -566,6 +607,40 @@ class PostProcessWindow(QDialog):
         self.progress.setValue(1)
         self.lbl_status.setText("AI 分类完成" if ok else "AI 分类结束（有错误/已停止）")
         self._set_busy(False)
+        self._move_bad_after_classify()
+
+    def _move_bad_after_classify(self):
+        if self.chk_move_bad is None or not self.chk_move_bad.isChecked():
+            return
+        target = self.edit_move_bad.text().strip()
+        if not target:
+            self.append_log("[警告] 分类后移动：还没选目标文件夹，跳过移动")
+            return
+        target = os.path.abspath(target)
+        if os.path.normcase(target) == os.path.normcase(self.folder):
+            self.append_log("[警告] 分类后移动：目标文件夹不能是源文件夹，跳过")
+            return
+        try:
+            os.makedirs(target, exist_ok=True)
+        except Exception as e:
+            self.append_log("[警告] 分类后移动：无法创建目标文件夹：%s" % e)
+            return
+        moved = 0
+        for r in list(self.rows):
+            if r["cat"] not in ("疑似", "无法判断"):
+                continue
+            src = r["path"]
+            if not os.path.isfile(src):
+                continue
+            try:
+                dst = self._unique_path(os.path.join(target, os.path.basename(src)))
+                shutil.move(src, dst)
+                moved += 1
+            except Exception as e:
+                self.append_log("[移动失败] %s: %s" % (os.path.basename(src), e))
+        if moved:
+            self.append_log("已把 %d 张 疑似/无法判断 移到：%s" % (moved, target))
+            self.load_folder(self.folder, quiet=True)
 
     # ---------------- 超分 ----------------
     def start_upscale(self):

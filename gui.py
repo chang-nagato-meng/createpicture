@@ -166,8 +166,30 @@ def available_loras(prof):
     return sorted(names, key=str.lower)
 
 
-# ---------------- 出图计数（累计 / 今日 / 效率） ----------------
 SHARED_ROOT = r"C:\Users\17797\Desktop\createpicture"
+LORA_NOTES_PATH = os.path.join(SHARED_ROOT if os.path.isdir(SHARED_ROOT) else APP_DIR, "LoRA备注.json")
+
+
+def load_lora_notes():
+    try:
+        with open(LORA_NOTES_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_lora_notes(notes):
+    try:
+        tmp = LORA_NOTES_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(notes, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, LORA_NOTES_PATH)
+    except Exception:
+        pass
+
+
+# ---------------- 出图计数（累计 / 今日 / 效率） ----------------
 STATS_PATH = os.path.join(SHARED_ROOT if os.path.isdir(SHARED_ROOT) else APP_DIR, "生图统计.json")
 BASELINE = {
     "total_base": 835,
@@ -261,7 +283,8 @@ def load_base_config():
                     st = float(l.get("strength", 0.8))
                 except (TypeError, ValueError):
                     st = 0.8
-                cleaned.append({"name": str(l["name"]).strip(), "strength": st})
+                cleaned.append({"name": str(l["name"]).strip(), "strength": st,
+                                "note": str(l.get("note") or "").strip()})
         p["loras"] = cleaned
     if "profile" not in cfg:
         cfg["profile"] = 1 if "8189" in str(cfg.get("server", "")) else 0
@@ -391,10 +414,10 @@ class PromptCard(QFrame):
 
 
 class LoraDialog(QDialog):
-    def __init__(self, parent, names, selected, lora_dir=""):
+    def __init__(self, parent, names, selected, lora_dir="", notes=None):
         super().__init__(parent)
         self.setWindowTitle("选择 LoRA")
-        self.resize(620, 460)
+        self.resize(860, 480)
         self.setStyleSheet("""
             QCheckBox { font-size: 14px; color: #222; }
             QCheckBox::indicator { width: 18px; height: 18px; border: 1px solid #b0b0b0; border-radius: 4px; background: #ffffff; }
@@ -402,6 +425,7 @@ class LoraDialog(QDialog):
         """)
         self.rows = []
         sel = {}
+        note_map = dict(notes or {})
         for l in selected or []:
             n = str(l.get("name") or "").strip()
             if n:
@@ -409,12 +433,14 @@ class LoraDialog(QDialog):
                     sel[n] = float(l.get("strength", 0.8))
                 except (TypeError, ValueError):
                     sel[n] = 0.8
+                if str(l.get("note") or "").strip() and not note_map.get(n):
+                    note_map[n] = str(l.get("note"))
         all_names = list(names)
         for n in sel:
             if n not in all_names:
                 all_names.append(n)
         layout = QVBoxLayout(self)
-        tip = QLabel("勾选要启用的 LoRA，并设强度（建议 0.6–0.9）。触发词要写进人物提示词里。\nLoRA 目录：" + (lora_dir or "（未找到）"))
+        tip = QLabel("勾选要启用的 LoRA，设强度（建议 0.6–0.9），可填备注（触发词/底模/版本/来源）。触发词要写进人物提示词里。\nLoRA 目录：" + (lora_dir or "（未找到）"))
         tip.setWordWrap(True)
         layout.addWidget(tip)
         scroll = QScrollArea()
@@ -431,7 +457,7 @@ class LoraDialog(QDialog):
             cb.setStyleSheet("color: #1a7f37; font-weight: bold;" if n in sel else "")
             cb.toggled.connect(lambda checked, w=cb: w.setStyleSheet("color: #1a7f37; font-weight: bold;" if checked else ""))
             cb.setToolTip(n if n in known else n + "（未找到文件）")
-            row.addWidget(cb, 1)
+            row.addWidget(cb, 2)
             row.addWidget(QLabel("强度"))
             sp = QDoubleSpinBox()
             sp.setRange(0.0, 2.0)
@@ -440,8 +466,14 @@ class LoraDialog(QDialog):
             sp.setValue(sel.get(n, 0.8))
             sp.setFixedWidth(70)
             row.addWidget(sp)
+            row.addWidget(QLabel("备注"))
+            note = QLineEdit()
+            note.setPlaceholderText("触发词 / 底模 / 版本 / 来源...")
+            note.setText(note_map.get(n, ""))
+            note.setMinimumWidth(300)
+            row.addWidget(note, 3)
             v.addLayout(row)
-            self.rows.append((n, cb, sp))
+            self.rows.append((n, cb, sp, note))
         if not all_names:
             v.addWidget(QLabel("（没有找到 LoRA 文件）"))
         v.addStretch(1)
@@ -454,10 +486,14 @@ class LoraDialog(QDialog):
 
     def result_loras(self):
         out = []
-        for n, cb, sp in self.rows:
+        for n, cb, sp, note in self.rows:
             if cb.isChecked():
-                out.append({"name": n, "strength": round(float(sp.value()), 2)})
+                out.append({"name": n, "strength": round(float(sp.value()), 2),
+                            "note": note.text().strip()})
         return out
+
+    def result_notes(self):
+        return {n: note.text().strip() for n, cb, sp, note in self.rows}
 
 
 class GenerateWorker(QThread):
@@ -828,9 +864,12 @@ class MainWindow(QMainWindow):
                 self, "没有 LoRA",
                 "当前环境没有找到 LoRA 文件。\n\n把 .safetensors 放到：\n%s\n\n放好后重新点「选择...」。" % (lora_dir or "（未找到 LoRA 目录）"))
             return
-        dlg = LoraDialog(self, names, selected, lora_dir)
+        dlg = LoraDialog(self, names, selected, lora_dir, notes=load_lora_notes())
         if dlg.exec() == QDialog.Accepted:
             prof["loras"] = dlg.result_loras()
+            merged = load_lora_notes()
+            merged.update(dlg.result_notes())
+            save_lora_notes({k: v for k, v in merged.items() if v})
             self.update_lora_label()
             self.save_config()
 
@@ -846,7 +885,15 @@ class MainWindow(QMainWindow):
             else:
                 self.lbl_loras.setText("")
                 self.lbl_loras.setStyleSheet("")
-            self.lbl_loras.setToolTip(profile_lora_dir(prof) or "")
+            tips = ["LoRA 目录：" + (profile_lora_dir(prof) or "（未找到）")]
+            shared_notes = load_lora_notes()
+            for l in loras:
+                tip_line = "%s ×%.2f" % (l.get("name", "?"), float(l.get("strength", 0.8) or 0))
+                note = shared_notes.get(l.get("name", "")) or l.get("note")
+                if note:
+                    tip_line += "    备注：" + str(note)
+                tips.append(tip_line)
+            self.lbl_loras.setToolTip("\n".join(tips))
         except Exception:
             pass
 
@@ -1205,7 +1252,7 @@ class MainWindow(QMainWindow):
                     st = float(l.get("strength", 0.8))
                 except (TypeError, ValueError):
                     st = 0.8
-                loras_sel.append({"name": name, "strength": st})
+                loras_sel.append({"name": name, "strength": st, "note": str(l.get("note") or "")})
         if loras_sel:
             avail = set(available_loras(prof))
             missing = [l["name"] for l in loras_sel if l["name"] not in avail]

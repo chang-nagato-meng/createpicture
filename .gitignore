@@ -17,3 +17,6 @@ __pycache__/
 生图统计.json
 batch_gen.py
 batch_gen.py.bak*
+
+# 个人 LoRA 备注（触发词等）
+LoRA备注.json
