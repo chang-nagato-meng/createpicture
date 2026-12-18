@@ -715,6 +715,13 @@ def move_generated_file(src, dst):
 CARD_MIME = "application/x-prompt-card-index"
 
 
+class ClickableCheckBox(QCheckBox):
+    """Checkbox whose entire label area toggles it (not just the tiny square)."""
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+
 class GenerateWorker(QThread):
     sig_log = Signal(str)
     sig_progress = Signal(int, int)
@@ -986,8 +993,13 @@ class MainWindow(QMainWindow):
         self.chk_upload.setChecked(False)
         self.chk_upload.setEnabled(False)
         top2.addWidget(self.chk_upload)
-        self.chk_resume = QCheckBox("断点续跑（跳过已完成的）")
+        self.chk_resume = ClickableCheckBox("断点续跑（跳过已完成的）")
         self.chk_resume.setChecked(bool(self.cfg.get("resume", True)))
+        self.chk_resume.setCursor(Qt.PointingHandCursor)
+        self.chk_resume.setToolTip("开启：跳过已完成的图；关闭：每次全部重跑。切换后立即保存，下一次开始生成生效。")
+        self.chk_resume.setStyleSheet(
+            "QCheckBox { padding: 2px 4px; } QCheckBox:checked { color: #1a7f37; font-weight: bold; }")
+        self.chk_resume.toggled.connect(self.on_resume_toggled)
         top2.addWidget(self.chk_resume)
         top2.addSpacing(16)
         top2.addWidget(QLabel("模型/环境："))
@@ -1211,6 +1223,12 @@ class MainWindow(QMainWindow):
         """)
 
     # ---------------- 模型/环境 & 出图目录 ----------------
+    def on_resume_toggled(self, checked):
+        self.cfg["resume"] = bool(checked)
+        self.save_config()
+        suffix = "（下一次开始生成生效）" if (self.worker and self.worker.isRunning()) else ""
+        self.append_log("断点续跑：%s%s" % ("开启" if checked else "关闭", suffix))
+
     def on_model_changed(self, idx):
         if self._loading or idx < 0:
             return

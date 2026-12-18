@@ -15,6 +15,7 @@ import image_meta
 
 DEFAULT_DB_PATH = r"C:\Users\17797\Desktop\createpicture\图库索引.sqlite"
 DEFAULT_CONFIG_PATH = r"C:\Users\17797\Desktop\createpicture\配置.json"
+DEFAULT_ALIAS_PATH = r"C:\Users\17797\Desktop\createpicture\项目别名.json"
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS images (
@@ -148,6 +149,54 @@ def iter_image_files(roots):
     return out
 
 
+def load_project_aliases(alias_path=None):
+    path = alias_path or DEFAULT_ALIAS_PATH
+    try:
+        with io.open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def apply_project_aliases(meta, projects=None, aliases=None):
+    """Normalize old project names/indices to the current config's project naming."""
+    if not isinstance(meta, dict):
+        return meta
+    if aliases is None:
+        aliases = load_project_aliases()
+    projects = projects or []
+    proj = meta.get("project") if isinstance(meta.get("project"), dict) else {}
+    ch = meta.get("character") if isinstance(meta.get("character"), dict) else {}
+    name = str(proj.get("name") or "")
+    idx = proj.get("index")
+    new_name = aliases.get(name, name)
+    cur_proj = None
+    if projects:
+        if isinstance(idx, int) and 1 <= idx <= len(projects):
+            cur_proj = projects[idx - 1]
+            new_name = str(cur_proj.get("name") or new_name)
+        else:
+            for i, p in enumerate(projects, 1):
+                if str(p.get("name") or "") == new_name:
+                    cur_proj = p
+                    idx = i
+                    break
+            if cur_proj is None and isinstance(idx, int) and 1 <= idx <= len(projects):
+                cur_proj = projects[idx - 1]
+    proj["name"] = new_name
+    if idx is not None:
+        proj["index"] = idx
+    if cur_proj is not None:
+        chars = cur_proj.get("characters") or []
+        ci = ch.get("index")
+        if isinstance(ci, int) and 1 <= ci <= len(chars) and not ch.get("name"):
+            ch["name"] = str(chars[ci - 1].get("name") or "")
+    meta["project"] = proj
+    meta["character"] = ch
+    return meta
+
+
 def _score(rec):
     s = 0
     if rec.get("metadata_source") == "sidecar":
@@ -163,6 +212,7 @@ def _score(rec):
 
 def record_from_path(path, projects=None):
     meta = image_meta.read_image_meta(path, projects)
+    meta = apply_project_aliases(meta, projects)
     try:
         st = os.stat(path)
         size, mtime = st.st_size, st.st_mtime
@@ -485,8 +535,9 @@ def distinct_values(db_path=None):
     con = _connect(db_path)
     try:
         ensure_schema(con)
-        out["projects"] = [r[0] for r in con.execute(
-            "SELECT DISTINCT project_name FROM images WHERE project_name<>'' ORDER BY project_name")]
+        out["projects"] = [{"index": r["pi"], "name": r["project_name"]} for r in con.execute(
+            "SELECT COALESCE(project_index, 999) AS pi, project_name FROM images "
+            "WHERE project_name<>'' GROUP BY project_name ORDER BY pi, project_name")]
         out["chars"] = [r[0] for r in con.execute(
             "SELECT DISTINCT char_name FROM images WHERE char_name<>'' ORDER BY char_name")]
         out["models"] = [r[0] for r in con.execute(

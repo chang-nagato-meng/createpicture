@@ -11,7 +11,7 @@ import image_meta
 import image_library
 
 from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
     QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox,
@@ -44,6 +44,122 @@ def _lora_sig(loras):
             st = 0.0
         out.append((str(l.get("name") or "").casefold(), st))
     return sorted(out)
+
+
+class ImageViewerDialog(QDialog):
+    """Built-in image viewer: prev/next within the current search results, close."""
+
+    def __init__(self, parent, paths, index=0, projects=None):
+        super().__init__(parent)
+        self.projects = projects or []
+        self.paths = [p for p in (paths or []) if p and os.path.exists(p)]
+        self.index = 0
+        if paths and 0 <= index < len(paths):
+            want = os.path.normcase(os.path.abspath(paths[index]))
+            for i, p in enumerate(self.paths):
+                if os.path.normcase(os.path.abspath(p)) == want:
+                    self.index = i
+                    break
+        self._pix = None
+        self.setWindowTitle("看图")
+        self.resize(1280, 850)
+        self.setStyleSheet(
+            "QDialog { background: #111; } QLabel { color: #ddd; } "
+            "QPushButton { padding: 5px 12px; }")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        top = QHBoxLayout()
+        self.btn_prev = QPushButton("← 上一张")
+        self.btn_prev.clicked.connect(self.prev_image)
+        top.addWidget(self.btn_prev)
+        self.btn_next = QPushButton("下一张 →")
+        self.btn_next.clicked.connect(self.next_image)
+        top.addWidget(self.btn_next)
+        self.lbl_pos = QLabel("")
+        top.addWidget(self.lbl_pos, 1)
+        self.btn_sys = QPushButton("用系统看图器打开")
+        self.btn_sys.clicked.connect(self.open_system)
+        top.addWidget(self.btn_sys)
+        self.btn_close = QPushButton("关闭")
+        self.btn_close.clicked.connect(self.accept)
+        top.addWidget(self.btn_close)
+        root.addLayout(top)
+        self.image_label = QLabel("")
+        self.image_label.setAlignment(Qt.AlignCenter)
+        self.image_label.setMinimumSize(320, 240)
+        self.image_label.setStyleSheet("background: #000;")
+        root.addWidget(self.image_label, 1)
+        self.lbl_info = QLabel("")
+        self.lbl_info.setWordWrap(True)
+        root.addWidget(self.lbl_info)
+        self._show_current()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Left:
+            self.prev_image()
+        elif event.key() == Qt.Key_Right:
+            self.next_image()
+        elif event.key() == Qt.Key_Escape:
+            self.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._rescale()
+
+    def _show_current(self):
+        if not self.paths:
+            self.lbl_pos.setText("没有可显示的图片")
+            self.btn_prev.setEnabled(False)
+            self.btn_next.setEnabled(False)
+            self.btn_sys.setEnabled(False)
+            return
+        p = self.paths[self.index]
+        self._pix = QPixmap(p)
+        self.lbl_pos.setText("%d / %d  ·  %s" % (self.index + 1, len(self.paths), os.path.basename(p)))
+        self.btn_prev.setEnabled(self.index > 0)
+        self.btn_next.setEnabled(self.index < len(self.paths) - 1)
+        self.btn_sys.setEnabled(True)
+        try:
+            meta = image_meta.read_image_meta(p, self.projects)
+            meta = image_library.apply_project_aliases(meta, self.projects)
+        except Exception:
+            meta = {}
+        bits = []
+        labels = image_meta.project_char_labels(meta) if meta else ""
+        if labels:
+            bits.append(labels)
+        if meta.get("seed") is not None:
+            bits.append("Seed " + str(meta.get("seed")))
+        if meta.get("loras"):
+            bits.append("LoRA " + _lora_text(meta.get("loras")))
+        self.lbl_info.setText(" ｜ ".join(bits))
+        self._rescale()
+
+    def _rescale(self):
+        if self._pix is not None and not self._pix.isNull():
+            size = self.image_label.size()
+            if size.width() < 20 or size.height() < 20:
+                return
+            self.image_label.setPixmap(self._pix.scaled(
+                size, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        elif self.paths:
+            self.image_label.setText("无法读取图片")
+
+    def prev_image(self):
+        if self.paths and self.index > 0:
+            self.index -= 1
+            self._show_current()
+
+    def next_image(self):
+        if self.paths and self.index < len(self.paths) - 1:
+            self.index += 1
+            self._show_current()
+
+    def open_system(self):
+        if self.paths and 0 <= self.index < len(self.paths):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.paths[self.index]))
 
 
 class ImageDropButton(QPushButton):
@@ -302,8 +418,22 @@ class ImageLookupDialog(QDialog):
             combo.blockSignals(True)
             combo.clear()
             combo.addItem("任意")
-            for v in vals.get(key, []):
-                combo.addItem(str(v))
+            if key == "projects":
+                current_names = {str(p.get("name") or "") for p in self._cfg().get("projects", [])}
+                for item in vals.get(key, []):
+                    if isinstance(item, dict):
+                        name = str(item.get("name") or "")
+                        idx = item.get("index")
+                        label = (("[%02d] " % idx) if isinstance(idx, int) else "") + name
+                    else:
+                        name = str(item)
+                        label = name
+                    if current_names and name not in current_names:
+                        continue
+                    combo.addItem(label, name)
+            else:
+                for v in vals.get(key, []):
+                    combo.addItem(str(v))
             combo.setCurrentIndex(0)
             combo.blockSignals(False)
 
@@ -336,6 +466,10 @@ class ImageLookupDialog(QDialog):
             stats.get("duplicates", 0), stats.get("elapsed", 0)))
 
     def _combo_value(self, combo):
+        if combo is getattr(self, "cmb_project", None):
+            data = combo.currentData()
+            if data:
+                return str(data)
         t = combo.currentText().strip()
         return "" if t in ("", "任意") else t
 
@@ -412,6 +546,7 @@ class ImageLookupDialog(QDialog):
         try:
             cfg = self._cfg()
             meta = image_meta.read_image_meta(path, cfg.get("projects") or [])
+            meta = image_library.apply_project_aliases(meta, cfg.get("projects") or [])
         except Exception as e:
             meta = image_meta._empty_meta(path)
             self.lbl_single_status.setText("读取失败：%s" % e)
@@ -516,9 +651,32 @@ class ImageLookupDialog(QDialog):
         QApplication.clipboard().setText(str(self.current_meta.get("seed")))
         self.lbl_single_status.setText("已复制 Seed")
 
+    def _viewer_context(self, path=None):
+        path = path or self.current_path
+        paths = [r.get("path") for r in self.results if r.get("path")] if self.results else []
+        idx = 0
+        if paths:
+            want = os.path.normcase(os.path.abspath(path)) if path else ""
+            found = False
+            for i, p in enumerate(paths):
+                if os.path.normcase(os.path.abspath(p)) == want:
+                    idx = i
+                    found = True
+                    break
+            if not found:
+                paths = [path] if path else []
+                idx = 0
+        elif path:
+            paths = [path]
+            idx = 0
+        return paths, idx
+
     def open_current_image(self):
-        if self.current_path and os.path.exists(self.current_path):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(self.current_path))
+        paths, idx = self._viewer_context(self.current_path)
+        if not paths:
+            return
+        dlg = ImageViewerDialog(self, paths, idx, projects=self._cfg().get("projects") or [])
+        dlg.exec()
 
     def jump_current(self):
         if not self.matches:
@@ -563,8 +721,14 @@ class ImageLookupDialog(QDialog):
 
     def _open_selected(self):
         p = self._selected_path()
-        if p:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(p))
+        if not p:
+            return
+        row = self.table.currentRow()
+        paths = [r.get("path") for r in self.results if r.get("path")]
+        idx = max(0, min(row, len(paths) - 1)) if paths else 0
+        dlg = ImageViewerDialog(self, paths or [p], idx,
+                                projects=self._cfg().get("projects") or [])
+        dlg.exec()
 
     # ---------------- drag/drop ----------------
     @staticmethod
