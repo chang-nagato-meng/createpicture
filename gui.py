@@ -922,20 +922,37 @@ class UploadWorker(QThread):
 
 
 class QueueListWidget(QListWidget):
-    """Queue list with safe internal reorder (never drops/removes items when released outside)."""
+    """Queue list with mouse-driven reorder.
+
+    Qt's native drag/drop is disabled on purpose: this list moves rows manually on mouse release,
+    so a row can never be dropped outside and removed, and the drag works regardless of windows.
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._press_pos = None
+        self._press_row = -1
         self._drag_row = -1
+        self._dragging = False
+        self.setDragEnabled(False)
+        self.setAcceptDrops(False)
+        self.setDragDropMode(QAbstractItemView.NoDragDrop)
+        self.setDropIndicatorShown(False)
+        self.setSelectionMode(QAbstractItemView.SingleSelection)
 
-    def startDrag(self, supportedActions):
-        self._drag_row = self.currentRow()
-        try:
-            # Copy-only avoids Qt's native MoveAction deleting a row when dropped outside the list.
-            # Our dropEvent below performs the actual reorder inside this widget.
-            super().startDrag(Qt.CopyAction)
-        finally:
-            self._drag_row = -1
+    def _row_at(self, pos):
+        it = self.itemAt(pos)
+        return self.row(it) if it is not None else -1
+
+    def _drop_index(self, pos):
+        idx = self.indexAt(pos)
+        if idx.isValid():
+            rect = self.visualItemRect(self.item(idx.row()))
+            return idx.row() + (1 if pos.y() > rect.center().y() else 0)
+        if self.count() == 0:
+            return 0
+        first = self.visualItemRect(self.item(0))
+        return 0 if pos.y() < first.top() else self.count()
 
     def _move_row(self, src, dest):
         if src < 0 or src >= self.count():
@@ -951,39 +968,49 @@ class QueueListWidget(QListWidget):
         self.viewport().update()
         return True
 
-    def dropEvent(self, event):
-        try:
-            if event.source() is not self:
-                event.ignore()
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            pos = event.position().toPoint()
+            self._press_pos = pos
+            self._press_row = self._row_at(pos)
+            self._drag_row = self._press_row
+            self._dragging = False
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (event.buttons() & Qt.LeftButton) and self._press_pos is not None and self._press_row >= 0:
+            pos = event.position().toPoint()
+            if not self._dragging and (pos - self._press_pos).manhattanLength() >= QApplication.startDragDistance():
+                self._dragging = True
+                self.setCursor(Qt.ClosedHandCursor)
+            if self._dragging:
+                raw = self._drop_index(pos)
+                hi = min(max(raw, 0), self.count() - 1)
+                if hi >= 0 and hi != self.currentRow():
+                    self.setCurrentRow(hi)
+                event.accept()
                 return
-            src = self._drag_row if self._drag_row >= 0 else self.currentRow()
-            if src < 0 or src >= self.count():
-                event.ignore()
-                return
-            try:
-                pos = event.position().toPoint()
-            except Exception:
-                pos = event.pos()
-            idx = self.indexAt(pos)
-            dest = self.count()
-            if idx.isValid():
-                dest = idx.row()
-                try:
-                    ind = self.dropIndicatorPosition()
-                except Exception:
-                    ind = QAbstractItemView.OnItem
-                if ind in (QAbstractItemView.BelowItem, QAbstractItemView.OnItem):
-                    dest += 1
-                elif ind == QAbstractItemView.AboveItem:
-                    pass
-            if dest > src:
-                dest -= 1
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._dragging and event.button() == Qt.LeftButton:
+            pos = event.position().toPoint()
+            raw = self._drop_index(pos)
+            src = self._drag_row
+            dest = raw - (1 if raw > src else 0)
+            self._dragging = False
+            self._drag_row = -1
+            self._press_pos = None
+            self._press_row = -1
+            self.unsetCursor()
             self._move_row(src, dest)
-            # Accept as the copy action so QAbstractItemView.startDrag never removes the source row;
-            # the row was already moved manually above.
-            event.acceptProposedAction()
-        except Exception:
-            event.ignore()
+            event.accept()
+            return
+        self._press_pos = None
+        self._press_row = -1
+        self._drag_row = -1
+        self._dragging = False
+        super().mouseReleaseEvent(event)
 
 
 class ProjectQueuePanel(QWidget):
@@ -1048,15 +1075,9 @@ class ProjectQueuePanel(QWidget):
 
         self.queue_list = QueueListWidget()
         self.queue_list.setMinimumHeight(140)
-        self.queue_list.setDragDropMode(QAbstractItemView.InternalMove)
-        self.queue_list.setDefaultDropAction(Qt.CopyAction)
-        self.queue_list.setDragEnabled(True)
-        self.queue_list.setAcceptDrops(True)
-        self.queue_list.setDropIndicatorShown(True)
-        self.queue_list.setSelectionMode(QAbstractItemView.SingleSelection)
         self.queue_list.setTextElideMode(Qt.ElideRight)
         self.queue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.queue_list.setToolTip("勾选要连续跑的项目；按住条目拖动可调整顺序")
+        self.queue_list.setToolTip("勾选要连续跑的项目；按住条目上下拖动可调整顺序")
         self.queue_list.itemChanged.connect(win._on_queue_item_changed)
         qlay.addWidget(self.queue_list, 1)
         lay.addWidget(box, 1)

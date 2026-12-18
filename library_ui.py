@@ -11,7 +11,7 @@ import image_meta
 import image_library
 
 from PySide6.QtCore import Qt, QUrl, Signal, QTimer
-from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtGui import QDesktopServices, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
     QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox,
@@ -121,6 +121,18 @@ class ImageViewerDialog(QDialog):
         self.lbl_info.setWordWrap(True)
         root.addWidget(self.lbl_info)
         self._show_current()
+
+        # Window-level shortcuts so Left/Right work even when a button or the scroll area has focus.
+        self.setFocusPolicy(Qt.StrongFocus)
+        self._sc_prev = QShortcut(QKeySequence(Qt.Key_Left), self)
+        self._sc_prev.setContext(Qt.WindowShortcut)
+        self._sc_prev.activated.connect(self.prev_image)
+        self._sc_next = QShortcut(QKeySequence(Qt.Key_Right), self)
+        self._sc_next.setContext(Qt.WindowShortcut)
+        self._sc_next.activated.connect(self.next_image)
+        self._sc_esc = QShortcut(QKeySequence(Qt.Key_Escape), self)
+        self._sc_esc.setContext(Qt.WindowShortcut)
+        self._sc_esc.activated.connect(self.accept)
 
     def keyPressEvent(self, event):
         key = event.key()
