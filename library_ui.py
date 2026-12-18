@@ -318,10 +318,14 @@ class ImageDropButton(QPushButton):
 
 
 class ImageLookupDialog(QDialog):
-    def __init__(self, win, db_path, initial_image=None):
+    def __init__(self, win, db_path, initial_image=None, embedded=False, on_close=None):
         super().__init__(win)
         self.win = win
         self.db_path = db_path
+        self.embedded = bool(embedded)
+        self.on_close = on_close
+        if self.embedded:
+            self.setWindowFlags(Qt.Widget)
         self.current_meta = None
         self.current_path = ""
         self.matches = []
@@ -341,6 +345,18 @@ class ImageLookupDialog(QDialog):
         else:
             self.tabs.setCurrentIndex(1)
             self.run_search()
+
+    def accept(self):
+        if getattr(self, "embedded", False) and callable(getattr(self, "on_close", None)):
+            self.on_close()
+            return
+        super().accept()
+
+    def reject(self):
+        if getattr(self, "embedded", False) and callable(getattr(self, "on_close", None)):
+            self.on_close()
+            return
+        super().reject()
 
     # ---------------- UI ----------------
     def _build_ui(self):

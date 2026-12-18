@@ -240,9 +240,14 @@ class ClassifyWorker(QThread):
 
 
 class PostProcessWindow(QDialog):
-    def __init__(self, main_win, app_dir):
+    def __init__(self, main_win, app_dir, embedded=False):
         super().__init__(main_win)
-        self.setWindowFlag(Qt.Window, True)
+        self.embedded = bool(embedded)
+        if self.embedded:
+            self.setWindowFlag(Qt.Window, False)
+            self.setWindowFlags(Qt.Widget)
+        else:
+            self.setWindowFlag(Qt.Window, True)
         self.setWindowTitle("图片后处理 — AI 超分 / AI 分类")
         self.resize(1120, 840)
         self.main = main_win

@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFrame, QHBoxLayout, QFileDialog, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+    QPushButton, QScrollArea, QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 if getattr(sys, "frozen", False):
@@ -921,24 +921,30 @@ class UploadWorker(QThread):
             self.sig_done.emit(False)
 
 
-class ProjectQueueWindow(QDialog):
-    """Standalone, resizable project queue window that can sit beside the main window."""
+class ProjectQueuePanel(QWidget):
+    """Right-side project queue panel embedded in the main window."""
 
     def __init__(self, win):
         super().__init__(win)
         self.win = win
-        self.setWindowTitle("项目队列")
-        self.resize(520, 700)
-        self.setWindowFlags(self.windowFlags() | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint)
-        self.setSizeGripEnabled(True)
+        self.setObjectName("queuePanel")
+        self.setMinimumWidth(360)
         self.setStyleSheet(
-            "QDialog { background: #f6f6f6; } QLabel#hint { color: #555; }"
-            "QFrame#queueBox { border: 1px solid #d8d8d8; border-radius: 8px; background: #fafafa; }")
+            "QWidget#queuePanel { background: #f2f3f5; border-left: 1px solid #d8d8d8; }"
+            "QLabel#hint { color: #555; } QLabel#qtitle { font-size: 15px; font-weight: bold; color: #222; }"
+            "QFrame#queueBox { border: 1px solid #d8d8d8; border-radius: 6px; background: #fafafa; }")
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(12, 10, 12, 10)
-        lay.setSpacing(8)
-        hint = QLabel("勾选项目 → 拖动调整顺序 → 开始队列。\n"
-                      "开始后自动切换项目，并加载该项目在当前环境里记住的 LoRA；停止/彻底停止也会停队列。")
+        lay.setContentsMargins(10, 10, 10, 8)
+        lay.setSpacing(6)
+        head = QHBoxLayout()
+        title = QLabel("项目队列")
+        title.setObjectName("qtitle")
+        head.addWidget(title)
+        self.lbl_queue_status = QLabel("未选择项目")
+        self.lbl_queue_status.setStyleSheet("color: #666;")
+        head.addWidget(self.lbl_queue_status, 1)
+        lay.addLayout(head)
+        hint = QLabel("勾选项目，按住条目拖动排序；开始后自动切换项目并加载各自 LoRA。日志在主窗口。")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
@@ -949,9 +955,6 @@ class ProjectQueueWindow(QDialog):
         qlay.setContentsMargins(8, 6, 8, 6)
         qlay.setSpacing(5)
         qhead = QHBoxLayout()
-        self.lbl_queue_status = QLabel("未开始")
-        self.lbl_queue_status.setStyleSheet("color: #666;")
-        qhead.addWidget(self.lbl_queue_status, 1)
         self.btn_queue_all = QPushButton("全选")
         self.btn_queue_all.setObjectName("small")
         self.btn_queue_all.clicked.connect(win.queue_select_all)
@@ -960,6 +963,7 @@ class ProjectQueueWindow(QDialog):
         self.btn_queue_clear.setObjectName("small")
         self.btn_queue_clear.clicked.connect(win.queue_select_none)
         qhead.addWidget(self.btn_queue_clear)
+        qhead.addStretch(1)
         self.btn_queue_start = QPushButton("开始队列")
         self.btn_queue_start.setObjectName("primary")
         self.btn_queue_start.clicked.connect(win.start_queue)
@@ -971,7 +975,7 @@ class ProjectQueueWindow(QDialog):
         qlay.addLayout(qhead)
 
         self.queue_list = QListWidget()
-        self.queue_list.setMinimumHeight(120)
+        self.queue_list.setMinimumHeight(140)
         self.queue_list.setDragDropMode(QAbstractItemView.InternalMove)
         self.queue_list.setDefaultDropAction(Qt.MoveAction)
         self.queue_list.setDragEnabled(True)
@@ -984,7 +988,7 @@ class ProjectQueueWindow(QDialog):
         self.queue_list.itemChanged.connect(win._on_queue_item_changed)
         qlay.addWidget(self.queue_list, 1)
         lay.addWidget(box, 1)
-        tip = QLabel("提示：本窗口可独立拖动/调整大小，放在主窗口旁边使用；运行日志在主窗口。")
+        tip = QLabel("中间分隔条可左右拖动，调整队列宽度；队列顺序只在本次打开有效。")
         tip.setObjectName("hint")
         tip.setWordWrap(True)
         lay.addWidget(tip)
@@ -994,7 +998,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("批量生图")
-        self.resize(1020, 800)
+        self.resize(1520, 820)
         self.cfg = load_base_config()
         self.projects = self.cfg["projects"]
         self.pidx = int(self.cfg["project"])
@@ -1005,12 +1009,54 @@ class MainWindow(QMainWindow):
         self.post_win = None
         self.stop_event = threading.Event()
         self._loading = False
+        self.queue_running = False
+        self._queue_indices = []
+        self._queue_pos = 0
+        self._queue_loading = False
+        self._queue_abort = False
 
         central = QWidget()
         self.setCentralWidget(central)
-        root = QVBoxLayout(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.main_tabs = QTabWidget()
+        self.main_tabs.setDocumentMode(True)
+        self.main_tabs.currentChanged.connect(self._on_main_tab_changed)
+        outer.addWidget(self.main_tabs)
+
+        self.gen_page = QWidget()
+        gen_lay = QHBoxLayout(self.gen_page)
+        gen_lay.setContentsMargins(0, 0, 0, 0)
+        gen_lay.setSpacing(0)
+        self.gen_split = QSplitter(Qt.Horizontal)
+        self.gen_split.setHandleWidth(6)
+        self.gen_split.setStyleSheet(
+            "QSplitter::handle { background: #d0d0d0; } QSplitter::handle:hover { background: #8ab4f8; }")
+        gen_lay.addWidget(self.gen_split)
+        left = QWidget()
+        root = QVBoxLayout(left)
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(10)
+        self.gen_split.addWidget(left)
+        self.queue_panel = ProjectQueuePanel(self)
+        self.gen_split.addWidget(self.queue_panel)
+        self.gen_split.setStretchFactor(0, 1)
+        self.gen_split.setStretchFactor(1, 0)
+        self.gen_split.setCollapsible(0, False)
+        self.gen_split.setCollapsible(1, False)
+        self.gen_split.setSizes([1000, 430])
+        self.main_tabs.addTab(self.gen_page, "生成 / 队列")
+
+        self.lookup_page = QWidget()
+        self.lookup_page.setLayout(QVBoxLayout())
+        self.lookup_page.layout().setContentsMargins(0, 0, 0, 0)
+        self.post_page = QWidget()
+        self.post_page.setLayout(QVBoxLayout())
+        self.post_page.layout().setContentsMargins(0, 0, 0, 0)
+        self.lookup_win = None
+        self.main_tabs.addTab(self.lookup_page, "查图 / 图库")
+        self.main_tabs.addTab(self.post_page, "超分 / 分类")
 
         # ---------------- 顶部：人物 & 参数 ----------------
         top = QHBoxLayout()
@@ -1048,10 +1094,6 @@ class MainWindow(QMainWindow):
         self.sp_cfg.setValue(float(self.cfg["cfg"])); self.sp_cfg.setFixedWidth(70)
         top.addWidget(self.sp_cfg)
         top.addStretch(1)
-        self.btn_queue_window = QPushButton("项目队列")
-        self.btn_queue_window.setToolTip("打开项目队列窗口（可放在主窗口旁边，独立调整大小）")
-        self.btn_queue_window.clicked.connect(self.open_queue_window)
-        top.addWidget(self.btn_queue_window)
         self.btn_post = QPushButton("超分")
         self.btn_post.setCheckable(True)
         self.btn_post.setToolTip("打开/关闭 图片超分 / AI 分类窗口")
@@ -1177,12 +1219,6 @@ class MainWindow(QMainWindow):
         self.log_edit.setPlaceholderText("运行日志...")
         root.addWidget(self.log_edit)
 
-        self.queue_running = False
-        self._queue_indices = []
-        self._queue_pos = 0
-        self._queue_loading = False
-        self._queue_abort = False
-
         self.apply_style()
 
         # 初始化人物下拉
@@ -1192,13 +1228,12 @@ class MainWindow(QMainWindow):
         self.update_output_display()
         self.update_lora_label()
         self.update_stats_label()
-        self.queue_win = ProjectQueueWindow(self)
-        self.queue_list = self.queue_win.queue_list
-        self.lbl_queue_status = self.queue_win.lbl_queue_status
-        self.btn_queue_all = self.queue_win.btn_queue_all
-        self.btn_queue_clear = self.queue_win.btn_queue_clear
-        self.btn_queue_start = self.queue_win.btn_queue_start
-        self.btn_queue_stop = self.queue_win.btn_queue_stop
+        self.queue_list = self.queue_panel.queue_list
+        self.lbl_queue_status = self.queue_panel.lbl_queue_status
+        self.btn_queue_all = self.queue_panel.btn_queue_all
+        self.btn_queue_clear = self.queue_panel.btn_queue_clear
+        self.btn_queue_start = self.queue_panel.btn_queue_start
+        self.btn_queue_stop = self.queue_panel.btn_queue_stop
         self.refresh_queue_list()
 
     # ---------------- LoRA 选择 ----------------
@@ -1310,27 +1345,58 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-    # ---------------- 后处理窗口 ----------------
+    # ---------------- 页面切换：查图 / 超分 ----------------
+    def _on_main_tab_changed(self, idx):
+        try:
+            cur = self.main_tabs.widget(idx)
+            if cur is self.post_page:
+                self._ensure_post_page()
+            elif cur is self.lookup_page:
+                self._ensure_lookup_page()
+            self.btn_post.blockSignals(True)
+            self.btn_post.setChecked(cur is self.post_page)
+            self.btn_post.blockSignals(False)
+        except Exception:
+            pass
+
+    def _ensure_post_page(self):
+        if self.post_win is None:
+            self.post_win = PostProcessWindow(self, APP_DIR, embedded=True)
+            self.post_page.layout().addWidget(self.post_win)
+            cur = self.edit_out.text().strip()
+            if cur and os.path.isdir(cur):
+                self.post_win.load_folder(cur)
+        return self.post_win
+
+    def _ensure_lookup_page(self):
+        if self.lookup_win is None:
+            self.lookup_win = ImageLookupDialog(
+                self, IMAGE_DB_PATH, embedded=True, on_close=self._close_lookup_tab)
+            self.lookup_page.layout().addWidget(self.lookup_win)
+        return self.lookup_win
+
+    def _close_lookup_tab(self):
+        try:
+            self.main_tabs.setCurrentWidget(self.gen_page)
+        except Exception:
+            pass
+
+    # ---------------- 后处理 ----------------
     def toggle_post(self, checked):
         if checked:
-            if self.post_win is None:
-                self.post_win = PostProcessWindow(self, APP_DIR)
-                cur = self.edit_out.text().strip()
-                if cur and os.path.isdir(cur):
-                    self.post_win.load_folder(cur)
-            self.post_win.show()
-            self.post_win.raise_()
-            self.post_win.activateWindow()
+            self._ensure_post_page()
+            self.main_tabs.setCurrentWidget(self.post_page)
         else:
-            if self.post_win is not None:
-                self.post_win.close()
+            if self.main_tabs.currentWidget() is self.post_page:
+                self.main_tabs.setCurrentWidget(self.gen_page)
 
     def shutdown_post(self):
         post = getattr(self, "post_win", None)
         if post is not None:
             try:
                 post.shutdown()
-                post.close()
+                if not getattr(post, "embedded", False):
+                    post.close()
             except Exception:
                 pass
 
@@ -1701,33 +1767,13 @@ class MainWindow(QMainWindow):
         if isinstance(image_path, bool):
             image_path = None
         try:
-            dlg = ImageLookupDialog(self, IMAGE_DB_PATH,
-                                    initial_image=image_path if isinstance(image_path, str) else None)
-            dlg.exec()
+            win = self._ensure_lookup_page()
+            if isinstance(image_path, str) and image_path:
+                win.inspect_path(image_path)
+                win.tabs.setCurrentIndex(0)
+            self.main_tabs.setCurrentWidget(self.lookup_page)
         except Exception as e:
-            QMessageBox.warning(self, "查图", "打开查图窗口失败：\n%s" % e)
-
-    def open_queue_window(self):
-        w = getattr(self, "queue_win", None)
-        if w is None:
-            return
-        try:
-            if not w.isVisible():
-                w.show()
-                scr = self.screen().availableGeometry() if self.screen() else None
-                if scr is not None:
-                    fg = self.frameGeometry()
-                    ww, wh = w.width(), w.height()
-                    x = fg.right() + 12
-                    y = fg.top()
-                    if x + ww > scr.right():
-                        x = max(scr.left(), scr.right() - ww - 4)
-                    y = max(scr.top(), min(y, scr.bottom() - wh - 4))
-                    w.move(x, y)
-            w.raise_()
-            w.activateWindow()
-        except Exception as e:
-            self.append_log("[队列窗口] %s" % e)
+            QMessageBox.warning(self, "查图", "打开查图页面失败：\n%s" % e)
 
     def jump_to_character(self, project_index, char_index):
         if self.worker and self.worker.isRunning():
@@ -2221,7 +2267,6 @@ def main():
     app.setFont(QFont("Microsoft YaHei UI", 10))
     win = MainWindow()
     win.show()
-    QTimer.singleShot(200, win.open_queue_window)
     if "--smoke" in sys.argv:
         QTimer.singleShot(1500, app.quit)
     return app.exec()
