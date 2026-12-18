@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFrame, QHBoxLayout, QFileDialog, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+    QPushButton, QScrollArea, QSpinBox, QSplitter, QVBoxLayout, QWidget,
 )
 
 if getattr(sys, "frozen", False):
@@ -1098,15 +1098,21 @@ class MainWindow(QMainWindow):
         run_row.addWidget(self.lbl_status)
         root.addLayout(run_row)
 
+        self.bottom_split = QSplitter(Qt.Vertical)
+        self.bottom_split.setHandleWidth(7)
+        self.bottom_split.setToolTip("拖动中间分隔条，调整运行日志和项目队列的高度")
+        self.bottom_split.setStyleSheet(
+            "QSplitter::handle { background: #d0d0d0; } QSplitter::handle:hover { background: #8ab4f8; }")
         self.log_edit = QPlainTextEdit()
         self.log_edit.setReadOnly(True)
-        self.log_edit.setFixedHeight(140)
+        self.log_edit.setMinimumHeight(70)
         self.log_edit.setPlaceholderText("运行日志...")
-        root.addWidget(self.log_edit)
+        self.bottom_split.addWidget(self.log_edit)
 
         # ---------------- 底部：项目队列 ----------------
         queue_frame = QFrame()
         queue_frame.setObjectName("queueBox")
+        queue_frame.setMinimumHeight(120)
         queue_frame.setStyleSheet(
             "QFrame#queueBox { border: 1px solid #d8d8d8; border-radius: 6px; background: #fafafa; }")
         qlay = QVBoxLayout(queue_frame)
@@ -1136,7 +1142,7 @@ class MainWindow(QMainWindow):
         qhead.addWidget(self.btn_queue_stop)
         qlay.addLayout(qhead)
         self.queue_list = QListWidget()
-        self.queue_list.setFixedHeight(92)
+        self.queue_list.setMinimumHeight(90)
         self.queue_list.setDragDropMode(QAbstractItemView.InternalMove)
         self.queue_list.setDefaultDropAction(Qt.MoveAction)
         self.queue_list.setDragEnabled(True)
@@ -1145,8 +1151,12 @@ class MainWindow(QMainWindow):
         self.queue_list.setSelectionMode(QAbstractItemView.SingleSelection)
         self.queue_list.setToolTip("勾选要连续跑的项目；按住条目拖动可调整顺序")
         self.queue_list.itemChanged.connect(self._on_queue_item_changed)
-        qlay.addWidget(self.queue_list)
-        root.addWidget(queue_frame)
+        qlay.addWidget(self.queue_list, 1)
+        self.bottom_split.addWidget(queue_frame)
+        self.bottom_split.setStretchFactor(0, 1)
+        self.bottom_split.setStretchFactor(1, 1)
+        self.bottom_split.setSizes([130, 240])
+        root.addWidget(self.bottom_split)
 
         self.queue_running = False
         self._queue_indices = []
