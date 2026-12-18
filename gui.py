@@ -66,7 +66,6 @@ def default_profiles():
             "checkpoint": "animagine-xl-4.0.safetensors",
             "comfy_output": os.path.join(APP_DIR, "ComfyUI", "ComfyUI", "output"),
             "output_dir": "",
-            "synced_dir": "",
             "start_bat": os.path.join(APP_DIR, "ComfyUI", "run_nvidia_gpu.bat"),
             "loras": [],
         },
@@ -76,7 +75,6 @@ def default_profiles():
             "checkpoint": "waiIllustriousSDXL_v170.safetensors",
             "comfy_output": os.path.join(APP_DIR, "出图", "未同步"),
             "output_dir": os.path.join(APP_DIR, "出图", "未同步"),
-            "synced_dir": os.path.join(APP_DIR, "出图", "已同步"),
             "start_bat": os.path.join(APP_DIR, "ComfyUI", "run_nvidia_gpu.bat"),
             "loras": [],
         },
@@ -106,17 +104,15 @@ def pick_profile(cfg):
 
 
 def effective_paths(cfg):
-    """返回 (ComfyUI 实际输出目录, 最终目标目录(未同步), 已同步目录)。"""
+    """返回 (ComfyUI 实际输出目录, 最终目标目录)。"""
     prof = pick_profile(cfg)
     comfy_out = resolve_path(prof.get("comfy_output") or "ComfyUI/ComfyUI/output")
     custom = (cfg.get("custom_output_dir") or "").strip()
     if custom:
         target = resolve_path(custom)
-        synced = os.path.join(target, "已同步")
     else:
         target = resolve_path(prof.get("output_dir") or prof.get("comfy_output") or "ComfyUI/ComfyUI/output")
-        synced = resolve_path(prof.get("synced_dir") or "")
-    return comfy_out, target, synced
+    return comfy_out, target
 
 
 # ---------------- LoRA ----------------
@@ -302,7 +298,6 @@ def load_base_config():
     cfg.setdefault("negative", "")
     cfg.setdefault("resume", True)
     cfg.setdefault("output_dir", "ComfyUI/ComfyUI/output")
-    cfg.setdefault("synced_dir", "")
     cfg.setdefault("profiles", default_profiles())
     profs = [p for p in cfg["profiles"] if isinstance(p, dict) and p.get("name")]
     if not profs:
@@ -1692,11 +1687,11 @@ class MainWindow(QMainWindow):
 
     def update_output_display(self):
         try:
-            _comfy, target, synced = effective_paths(self.collect_config())
+            _comfy, target = effective_paths(self.collect_config())
         except Exception:
-            target, synced = "", ""
+            target = ""
         self.edit_out.setText(target)
-        self.edit_out.setToolTip("新图会保存到这里；已同步目录（仅作为兼容字段保留）：%s" % (synced or "（未设置）"))
+        self.edit_out.setToolTip("新图会保存到这里（ComfyUI 输出目录会先移动到这里）")
 
     def ensure_comfyui(self, cfg, prof):
         """连不上就自动启动对应端的 ComfyUI 并等待就绪。"""
@@ -2414,9 +2409,8 @@ class MainWindow(QMainWindow):
         prof = pick_profile(cfg)
         cfg["server"] = prof.get("server", cfg["server"])
         cfg["checkpoint"] = prof.get("checkpoint", cfg["checkpoint"])
-        comfy_out, target_out, synced = effective_paths(cfg)
+        comfy_out, target_out = effective_paths(cfg)
         self._server = cfg["server"]
-        self._synced = synced
 
         # 只跑当前选中的项目（不同项目互不干扰）
         proj = cfg["projects"][int(cfg["project"])]
