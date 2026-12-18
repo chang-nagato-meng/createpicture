@@ -41,7 +41,11 @@ CREATE TABLE IF NOT EXISTS images (
     metadata_source TEXT,
     comfy_prompt_id TEXT,
     prompt_norm TEXT,
-    indexed_at TEXT
+    indexed_at TEXT,
+    derived_from TEXT,
+    derived_from_name TEXT,
+    is_upscale INTEGER DEFAULT 0,
+    upscale_json TEXT
 );
 CREATE TABLE IF NOT EXISTS image_loras (
     image_id INTEGER NOT NULL,
@@ -74,6 +78,14 @@ def _connect(db_path):
 
 def ensure_schema(con):
     con.executescript(SCHEMA_SQL)
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(images)")}
+        for name, decl in (("derived_from", "TEXT"), ("derived_from_name", "TEXT"),
+                           ("is_upscale", "INTEGER DEFAULT 0"), ("upscale_json", "TEXT")):
+            if name not in cols:
+                con.execute("ALTER TABLE images ADD COLUMN %s %s" % (name, decl))
+    except Exception:
+        pass
 
 
 def load_config(config_path=None):
@@ -226,6 +238,7 @@ def record_from_path(path, projects=None):
     ch = meta.get("character") or {}
     loras = meta.get("loras") or []
     params = meta.get("params") or {}
+    up = meta.get("upscale") if isinstance(meta.get("upscale"), dict) else None
     return {
         "sha256": sha,
         "path": os.path.abspath(path),
@@ -248,6 +261,10 @@ def record_from_path(path, projects=None):
         "metadata_source": meta.get("_source") or "none",
         "comfy_prompt_id": meta.get("comfy_prompt_id") or "",
         "prompt_norm": image_meta.normalize_text(meta.get("prompt") or ""),
+        "derived_from": meta.get("derived_from") or "",
+        "derived_from_name": meta.get("derived_from_name") or "",
+        "is_upscale": 1 if (meta.get("source") == "upscale" or meta.get("derived_from")) else 0,
+        "upscale": up,
         "_meta": meta,
     }
 
@@ -256,8 +273,9 @@ def _insert_record(con, rec, now):
     cur = con.execute(
         """INSERT INTO images(sha256,path,filename,size,mtime,project_index,project_name,
              char_index,char_name,k,prompt,negative,seed,model,profile,loras_json,params_json,
-             created_at,metadata_source,comfy_prompt_id,prompt_norm,indexed_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             created_at,metadata_source,comfy_prompt_id,prompt_norm,indexed_at,
+             derived_from,derived_from_name,is_upscale,upscale_json)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (rec.get("sha256"), rec["path"], rec["filename"], rec.get("size"), rec.get("mtime"),
          rec.get("project_index"), rec.get("project_name"), rec.get("char_index"),
          rec.get("char_name"), rec.get("k"), rec.get("prompt"), rec.get("negative"),
@@ -265,7 +283,10 @@ def _insert_record(con, rec, now):
          json.dumps(rec.get("loras") or [], ensure_ascii=False),
          json.dumps(rec.get("params") or {}, ensure_ascii=False),
          rec.get("created_at"), rec.get("metadata_source"), rec.get("comfy_prompt_id"),
-         rec.get("prompt_norm"), now))
+         rec.get("prompt_norm"), now,
+         rec.get("derived_from") or "", rec.get("derived_from_name") or "",
+         int(rec.get("is_upscale") or 0),
+         json.dumps(rec.get("upscale") or {}, ensure_ascii=False) if rec.get("upscale") else ""))
     iid = cur.lastrowid
     for l in (rec.get("loras") or []):
         con.execute("INSERT INTO image_loras(image_id,name,strength) VALUES(?,?,?)",
@@ -425,8 +446,11 @@ def _lora_set_matches(recorded_names, query_tokens, exact):
 
 
 def search_images(db_path=None, prompt="", exact_prompt=False, lora_text="", exact_loras=False,
-                  seed="", project="", character="", model="", limit=300):
-    """Search indexed images. Prompt matching is case-insensitive/whitespace-normalized."""
+                  seed="", project="", character="", model="", limit=300, prefer_upscaled=True):
+    """Search indexed images. Prompt matching is case-insensitive/whitespace-normalized.
+
+    prefer_upscaled=True hides an original row when a live upscaled derivative exists.
+    """
     db_path = db_path or DEFAULT_DB_PATH
     lora_names = _parse_lora_query(lora_text)
     where = []
@@ -475,16 +499,34 @@ def search_images(db_path=None, prompt="", exact_prompt=False, lora_text="", exa
                 ids):
             lmap.setdefault(lr["image_id"], []).append(
                 {"name": lr["name"], "strength": lr["strength"]})
+        # original path -> live upscaled derivative (newest wins)
+        up_map = {}
+        if prefer_upscaled:
+            for ur in con.execute(
+                    "SELECT derived_from, path FROM images WHERE derived_from IS NOT NULL "
+                    "AND derived_from <> '' ORDER BY mtime DESC, id DESC"):
+                key = os.path.normcase(os.path.abspath(ur["derived_from"]))
+                if key not in up_map and ur["path"]:
+                    up_map[key] = ur["path"]
         out = []
         for r in rows:
             loras = lmap.get(r["id"], [])
             if exact_loras and lora_names:
                 if not _lora_set_matches([l.get("name") for l in loras], lora_names, True):
                     continue
+            if prefer_upscaled and not r["is_upscale"]:
+                key = os.path.normcase(os.path.abspath(r["path"]))
+                target = up_map.get(key)
+                if target and os.path.exists(target):
+                    continue
             try:
                 params_obj = json.loads(r["params_json"] or "{}")
             except Exception:
                 params_obj = {}
+            try:
+                up_obj = json.loads(r["upscale_json"] or "{}") if r["upscale_json"] else {}
+            except Exception:
+                up_obj = {}
             out.append({
                 "id": r["id"], "path": r["path"], "filename": r["filename"],
                 "sha256": r["sha256"], "size": r["size"], "mtime": r["mtime"],
@@ -496,12 +538,52 @@ def search_images(db_path=None, prompt="", exact_prompt=False, lora_text="", exa
                 "created_at": r["created_at"] or "",
                 "metadata_source": r["metadata_source"] or "",
                 "comfy_prompt_id": r["comfy_prompt_id"] or "",
+                "derived_from": r["derived_from"] or "",
+                "is_upscale": bool(r["is_upscale"]),
+                "upscale": up_obj,
             })
             if len(out) >= max(1, int(limit)):
                 break
         return out
     finally:
         con.close()
+
+
+def preferred_image_paths(paths, db_path=None):
+    """Resolve originals to their live upscaled derivatives; dedupe, preserve order."""
+    db_path = db_path or DEFAULT_DB_PATH
+    up_map = {}
+    if os.path.exists(db_path):
+        con = _connect(db_path)
+        try:
+            ensure_schema(con)
+            for r in con.execute(
+                    "SELECT derived_from, path FROM images WHERE derived_from IS NOT NULL "
+                    "AND derived_from <> '' ORDER BY mtime DESC, id DESC"):
+                key = os.path.normcase(os.path.abspath(r["derived_from"]))
+                if key not in up_map and r["path"]:
+                    up_map[key] = r["path"]
+        except Exception:
+            up_map = {}
+        finally:
+            con.close()
+    out = []
+    seen = set()
+    for p in (paths or []):
+        if not p:
+            continue
+        key = os.path.normcase(os.path.abspath(p))
+        target = up_map.get(key, p)
+        if not os.path.exists(target) and os.path.exists(p):
+            target = p
+        if not os.path.exists(target):
+            continue
+        tkey = os.path.normcase(os.path.abspath(target))
+        if tkey in seen:
+            continue
+        seen.add(tkey)
+        out.append(target)
+    return out
 
 
 def index_stats(db_path=None):

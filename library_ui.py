@@ -52,14 +52,18 @@ class ImageViewerDialog(QDialog):
     def __init__(self, parent, paths, index=0, projects=None):
         super().__init__(parent)
         self.projects = projects or []
-        self.paths = [p for p in (paths or []) if p and os.path.exists(p)]
+        raw_paths = [p for p in (paths or []) if p]
+        # Originals with an upscaled derivative resolve to the upscaled image.
+        self.paths = image_library.preferred_image_paths(raw_paths)
         self.index = 0
-        if paths and 0 <= index < len(paths):
-            want = os.path.normcase(os.path.abspath(paths[index]))
-            for i, p in enumerate(self.paths):
-                if os.path.normcase(os.path.abspath(p)) == want:
-                    self.index = i
-                    break
+        if raw_paths and 0 <= index < len(raw_paths):
+            req = image_library.preferred_image_paths([raw_paths[index]])
+            if req:
+                want = os.path.normcase(os.path.abspath(req[0]))
+                for i, p in enumerate(self.paths):
+                    if os.path.normcase(os.path.abspath(p)) == want:
+                        self.index = i
+                        break
         self._pix = None
         self.fit_mode = True
         self.zoom = 1.0
@@ -707,6 +711,12 @@ class ImageLookupDialog(QDialog):
         lines = ["图片：" + (meta.get("image") or os.path.basename(path)),
                  "路径：" + path,
                  "参数来源：" + src]
+        try:
+            pref = image_library.preferred_image_paths([path], self.db_path)
+            if pref and os.path.normcase(os.path.abspath(pref[0])) != os.path.normcase(os.path.abspath(path)):
+                lines.append("超分版：" + os.path.basename(pref[0]) + "（查看器优先打开它）")
+        except Exception:
+            pass
         if meta.get("_source") == "none":
             lines += ["", "这张图没有 sidecar，PNG 里也没有可解析的 prompt 元数据；",
                       "无法反查 Prompt / Seed / 模型 / LoRA。仍然可以打开图片。"]
