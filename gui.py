@@ -422,6 +422,16 @@ class CharDragHandle(QLabel):
         super().mouseReleaseEvent(event)
 
 
+def _char_enabled(ch):
+    try:
+        v = ch.get("enabled", True)
+    except Exception:
+        return False
+    if isinstance(v, str):
+        return v.strip().lower() not in ("0", "false", "no", "off")
+    return bool(v)
+
+
 class PromptCard(QFrame):
     def __init__(self, win, index, data):
         super().__init__()
@@ -443,12 +453,18 @@ class PromptCard(QFrame):
         btn_rename.setToolTip("修改这个人物显示的名称")
         btn_rename.clicked.connect(lambda: win.rename_prompt(self.index))
         head.addWidget(btn_rename)
-        head.addSpacing(18)
+        self.chk_run = QCheckBox("跑")
+        self.chk_run.setToolTip("勾选=参与生成；取消后保留提示词但不生成（可随时再勾上）")
+        self.chk_run.setChecked(bool(data.get("enabled", True)))
+        self.chk_run.toggled.connect(lambda v: win.on_card_enabled_changed(self.index, bool(v)))
+        head.addWidget(self.chk_run)
+        head.addSpacing(10)
         head.addWidget(QLabel("数目："))
         self.spin = QSpinBox()
         self.spin.setRange(1, 999)
         self.spin.setValue(int(data.get("count", 4)))
         self.spin.setFixedWidth(80)
+        self.spin.valueChanged.connect(lambda v: win.on_card_count_changed(self.index, int(v)))
         head.addWidget(self.spin)
         head.addStretch(1)
         btn_del = QPushButton("删除")
@@ -478,16 +494,34 @@ class PromptCard(QFrame):
         self.neg_edit.setFixedHeight(56)
         row_neg.addWidget(self.neg_edit, 1)
         layout.addLayout(row_neg)
+        self._apply_enabled_style()
 
     def data(self):
         return {
             "prompt": self.pos_edit.toPlainText().strip(),
             "negative": self.neg_edit.toPlainText().strip(),
             "count": int(self.spin.value()),
+            "enabled": bool(self.chk_run.isChecked()),
         }
 
     def set_name(self, name):
         self.name_label.setText(name)
+
+    def _apply_enabled_style(self):
+        on = bool(self.chk_run.isChecked())
+        self.name_label.setStyleSheet("" if on else "color: #999;")
+        self.setToolTip("" if on else "这个角色当前不参与生成；提示词仍保留")
+
+    def set_enabled(self, on):
+        self.chk_run.blockSignals(True)
+        self.chk_run.setChecked(bool(on))
+        self.chk_run.blockSignals(False)
+        self._apply_enabled_style()
+
+    def set_count(self, count):
+        self.spin.blockSignals(True)
+        self.spin.setValue(max(1, min(999, int(count))))
+        self.spin.blockSignals(False)
 
     def _set_drop_highlight(self, on):
         self.setStyleSheet("QFrame#card { border: 2px solid #3b82f6; border-radius: 8px; }" if on else "")
@@ -921,6 +955,171 @@ class UploadWorker(QThread):
             self.sig_done.emit(False)
 
 
+class ProjectRolesPanel(QWidget):
+    """Right-hand panel: per-project character enable/count editing (embedded, shown on project click)."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.project_index = -1
+        self.rows = []
+        self._loading = False
+        self.setObjectName("rolesPanel")
+        self.setMinimumWidth(330)
+        self.setStyleSheet(
+            "QWidget#rolesPanel { background: #f2f3f5; border-left: 1px solid #d8d8d8; }"
+            "QLabel#rtitle { font-size: 15px; font-weight: bold; color: #222; }"
+            "QLabel#rproj { font-size: 14px; font-weight: bold; color: #1a5fb4; }"
+            "QLabel#rhint { color: #666; }"
+            "QFrame#roleRow { background: #ffffff; border: 1px solid #e0e0e0; border-radius: 5px; }"
+            "QFrame#roleRow:hover { border-color: #9cc2f5; }"
+            "QCheckBox::indicator { width: 18px; height: 18px; border: 1px solid #b0b0b0; border-radius: 4px; background: #ffffff; }"
+            "QCheckBox::indicator:checked { background: #2ea44f; border: 1px solid #2ea44f; }"
+            "QSpinBox { padding: 2px 4px; }")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 8)
+        lay.setSpacing(6)
+        head = QHBoxLayout()
+        title = QLabel("项目角色")
+        title.setObjectName("rtitle")
+        head.addWidget(title)
+        head.addStretch(1)
+        self.btn_hide = QPushButton("收起")
+        self.btn_hide.setObjectName("small")
+        self.btn_hide.setToolTip("收起右侧角色栏")
+        self.btn_hide.clicked.connect(win.hide_roles_panel)
+        head.addWidget(self.btn_hide)
+        lay.addLayout(head)
+        self.lbl_project = QLabel("未选择项目")
+        self.lbl_project.setObjectName("rproj")
+        self.lbl_project.setWordWrap(True)
+        lay.addWidget(self.lbl_project)
+        hint = QLabel("勾选=跑，取消=不跑；张数直接改，立即保存并同步队列。")
+        hint.setObjectName("rhint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        host = QWidget()
+        host.setObjectName("roleHost")
+        host.setStyleSheet("QWidget#roleHost { background: transparent; }")
+        self.rows_layout = QVBoxLayout(host)
+        self.rows_layout.setContentsMargins(0, 0, 0, 0)
+        self.rows_layout.setSpacing(6)
+        self.rows_layout.addStretch(1)
+        self.scroll.setWidget(host)
+        lay.addWidget(self.scroll, 1)
+
+        foot = QHBoxLayout()
+        self.btn_all = QPushButton("全跑")
+        self.btn_all.setObjectName("small")
+        self.btn_all.clicked.connect(lambda: self._set_all(True))
+        foot.addWidget(self.btn_all)
+        self.btn_none = QPushButton("全不跑")
+        self.btn_none.setObjectName("small")
+        self.btn_none.clicked.connect(lambda: self._set_all(False))
+        foot.addWidget(self.btn_none)
+        foot.addStretch(1)
+        self.lbl_summary = QLabel("")
+        self.lbl_summary.setStyleSheet("color: #444;")
+        foot.addWidget(self.lbl_summary)
+        lay.addLayout(foot)
+
+    def set_project(self, index):
+        self.project_index = int(index)
+        self.refresh()
+
+    def _clear_rows(self):
+        while self.rows_layout.count():
+            item = self.rows_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self.rows = []
+        self.rows_layout.addStretch(1)
+
+    def refresh(self):
+        self._loading = True
+        self._clear_rows()
+        proj = None
+        if 0 <= self.project_index < len(self.win.projects):
+            proj = self.win.projects[self.project_index]
+        if proj is None:
+            self.lbl_project.setText("未选择项目")
+            self.lbl_summary.setText("")
+            self._loading = False
+            return
+        chars = proj.get("characters", [])
+        self.lbl_project.setText("[%02d] %s" % (self.project_index + 1, proj.get("name") or ""))
+        for ci, ch in enumerate(chars):
+            row = QFrame()
+            row.setObjectName("roleRow")
+            h = QHBoxLayout(row)
+            h.setContentsMargins(8, 5, 8, 5)
+            h.setSpacing(8)
+            cb = QCheckBox()
+            cb.setChecked(_char_enabled(ch))
+            cb.setToolTip("勾选=这个角色参与生成；取消=不跑（保留提示词）")
+            lab = QLabel(str(ch.get("name") or ("人物%d" % (ci + 1))))
+            lab.setStyleSheet("" if _char_enabled(ch) else "color: #999;")
+            prompt = str(ch.get("prompt") or "").strip()
+            lab.setToolTip((prompt[:240] + ("..." if len(prompt) > 240 else "")) if prompt else "（提示词为空，不会生成）")
+            sp = QSpinBox()
+            sp.setRange(1, 999)
+            sp.setValue(max(1, int(ch.get("count", 1) or 1)))
+            sp.setFixedWidth(72)
+            sp.setToolTip("这个角色跑几张")
+            cb.toggled.connect(lambda v, i=ci: self._on_enabled(i, bool(v)))
+            sp.valueChanged.connect(lambda v, i=ci: self._on_count(i, int(v)))
+            h.addWidget(cb)
+            h.addWidget(lab, 1)
+            h.addWidget(QLabel("张"))
+            h.addWidget(sp)
+            self.rows_layout.insertWidget(self.rows_layout.count() - 1, row)
+            self.rows.append({"frame": row, "cb": cb, "label": lab, "spin": sp})
+        self._update_summary()
+        self._loading = False
+
+    def _update_summary(self):
+        proj = None
+        if 0 <= self.project_index < len(self.win.projects):
+            proj = self.win.projects[self.project_index]
+        if proj is None:
+            self.lbl_summary.setText("")
+            return
+        chars = proj.get("characters", [])
+        enabled = sum(1 for c in chars if _char_enabled(c))
+        jobs = sum(max(1, int(c.get("count", 1) or 1)) for c in chars
+                   if _char_enabled(c) and (c.get("prompt") or "").strip())
+        self.lbl_summary.setText("启用 %d/%d 人 · 共 %d 张" % (enabled, len(chars), jobs))
+
+    def _on_enabled(self, ci, checked):
+        if self._loading:
+            return
+        self.win.set_character_enabled(self.project_index, ci, checked, refresh_panel=False)
+        if 0 <= ci < len(self.rows):
+            self.rows[ci]["label"].setStyleSheet("" if checked else "color: #999;")
+        self._update_summary()
+
+    def _on_count(self, ci, value):
+        if self._loading:
+            return
+        self.win.set_character_count(self.project_index, ci, value, refresh_panel=False)
+        self._update_summary()
+
+    def _set_all(self, on):
+        if not (0 <= self.project_index < len(self.win.projects)):
+            return
+        proj = self.win.projects[self.project_index]
+        for ch in proj.get("characters", []):
+            ch["enabled"] = bool(on)
+        self.win.apply_character_change(self.project_index, refresh_panel=False)
+        self.refresh()
+
+
 class QueueListWidget(QListWidget):
     """Queue list with mouse-driven reorder.
 
@@ -1043,7 +1242,7 @@ class ProjectQueuePanel(QWidget):
         self.lbl_queue_status.setStyleSheet("color: #666;")
         head.addWidget(self.lbl_queue_status, 1)
         lay.addLayout(head)
-        hint = QLabel("勾选项目，按住条目拖动排序；开始后自动切换项目并加载各自 LoRA。日志在主窗口。")
+        hint = QLabel("勾选=项目参与队列；按住条目上下拖动排序；点项目行可在右侧改角色张数/是否参与。日志在主窗口。")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
@@ -1134,11 +1333,16 @@ class MainWindow(QMainWindow):
         self.gen_split.addWidget(left)
         self.queue_panel = ProjectQueuePanel(self)
         self.gen_split.addWidget(self.queue_panel)
+        self.roles_panel = ProjectRolesPanel(self)
+        self.gen_split.addWidget(self.roles_panel)
+        self.roles_panel.hide()
         self.gen_split.setStretchFactor(0, 1)
         self.gen_split.setStretchFactor(1, 0)
+        self.gen_split.setStretchFactor(2, 0)
         self.gen_split.setCollapsible(0, False)
         self.gen_split.setCollapsible(1, False)
-        self.gen_split.setSizes([1000, 430])
+        self.gen_split.setCollapsible(2, True)
+        self.gen_split.setSizes([1000, 430, 0])
         self.main_tabs.addTab(self.gen_page, "生成 / 队列")
 
         self.lookup_page = QWidget()
@@ -1327,6 +1531,7 @@ class MainWindow(QMainWindow):
         self.btn_queue_clear = self.queue_panel.btn_queue_clear
         self.btn_queue_start = self.queue_panel.btn_queue_start
         self.btn_queue_stop = self.queue_panel.btn_queue_stop
+        self.queue_list.itemClicked.connect(self._on_queue_item_clicked)
         self.refresh_queue_list()
 
     # ---------------- LoRA 选择 ----------------
@@ -1657,20 +1862,22 @@ class MainWindow(QMainWindow):
         ret = QMessageBox.question(self, "一键清空", "确定清空当前项目里的所有人物？")
         if ret != QMessageBox.Yes:
             return
-        self.chars[:] = [{"name": "人物1", "prompt": "", "negative": "", "count": 4}]
+        self.chars[:] = [{"name": "人物1", "prompt": "", "negative": "", "count": 4, "enabled": True}]
         self.load_char()
         self.save_config()
         self.refresh_queue_list()
+        self._refresh_roles_panel()
         self.append_log("已清空当前项目的人物")
 
     def add_prompt(self):
         # 「＋ 添加人物」：给当前项目加一个人物卡片
         self.save_ui()
         self.chars.append({"name": "人物%d" % (len(self.chars) + 1),
-                           "prompt": "", "negative": "", "count": 4})
+                           "prompt": "", "negative": "", "count": 4, "enabled": True})
         self.load_char()
         self.save_config()
         self.refresh_queue_list()
+        self._refresh_roles_panel()
 
     def rename_prompt(self, index):
         self.save_ui()
@@ -1687,6 +1894,7 @@ class MainWindow(QMainWindow):
         if index < len(self.cards):
             self.cards[index].set_name(name)
         self.save_config()
+        self._refresh_roles_panel()
 
     def rename_project(self):
         self.save_ui()
@@ -1711,6 +1919,7 @@ class MainWindow(QMainWindow):
         self.update_lora_label()
         self.save_config()
         self.refresh_queue_list()
+        self._refresh_roles_panel()
         self.append_log("项目已改名：%s → %s" % (cur, name))
 
     def remove_prompt(self, index):
@@ -1722,6 +1931,7 @@ class MainWindow(QMainWindow):
         self.load_char()
         self.save_config()
         self.refresh_queue_list()
+        self._refresh_roles_panel()
 
     def add_char(self):
         # 「＋项目」：新建一个项目，项目内独立跑，不会串到别的项目
@@ -1735,7 +1945,7 @@ class MainWindow(QMainWindow):
         self._store_current_project_lora()
         self.save_ui()
         self.projects.append({"name": name, "characters": [
-            {"name": "人物1", "prompt": "", "negative": "", "count": 4}]})
+            {"name": "人物1", "prompt": "", "negative": "", "count": 4, "enabled": True}]})
         self.pidx = len(self.projects) - 1
         self.cfg["project"] = self.pidx
         self.chars = self.projects[self.pidx]["characters"]
@@ -1745,6 +1955,7 @@ class MainWindow(QMainWindow):
         self.update_lora_label()
         self.save_config()
         self.refresh_queue_list()
+        self._refresh_roles_panel()
 
     def remove_char(self):
         if len(self.projects) <= 1:
@@ -1755,6 +1966,7 @@ class MainWindow(QMainWindow):
         if ret != QMessageBox.Yes:
             return
         self.save_ui()
+        removed_idx = self.pidx
         del self.projects[self.pidx]
         for prof in self.cfg["profiles"]:
             (prof.get("project_loras") or {}).pop(name, None)
@@ -1767,6 +1979,14 @@ class MainWindow(QMainWindow):
         self.update_lora_label()
         self.save_config()
         self.refresh_queue_list()
+        if self.roles_panel.isVisible():
+            sel = self.roles_panel.project_index
+            if sel == removed_idx:
+                self.roles_panel.set_project(self.pidx)
+            elif sel > removed_idx:
+                self.roles_panel.set_project(sel - 1)
+            else:
+                self.roles_panel.refresh()
 
     def clear_project_progress(self, prof_name, proj_name):
         try:
@@ -1855,6 +2075,7 @@ class MainWindow(QMainWindow):
         moved = self._remap_progress_for_reorder(self.projects[self.pidx]["name"], mapping)
         self.append_log("人物顺序已调整：位置 %d → %d%s" % (
             src + 1, insert_index + 1, "，同步断点 %d 条" % moved if moved else ""))
+        self._refresh_roles_panel()
 
     def open_library(self, image_path=None):
         if isinstance(image_path, bool):
@@ -1898,6 +2119,112 @@ class MainWindow(QMainWindow):
             project_index + 1, self.projects[project_index]["name"], char_index + 1))
         return True
 
+    # ---------------- 项目角色（右侧栏） ----------------
+    def _on_queue_item_clicked(self, item):
+        if item is None:
+            return
+        name = item.data(Qt.UserRole)
+        names = [str(p.get("name") or "") for p in self.projects]
+        if name in names:
+            self.show_project_roles(names.index(name))
+
+    def show_project_roles(self, project_index):
+        try:
+            project_index = int(project_index)
+        except Exception:
+            return
+        if not (0 <= project_index < len(self.projects)):
+            return
+        try:
+            self.save_ui()
+        except Exception:
+            pass
+        self.roles_panel.set_project(project_index)
+        if not self.roles_panel.isVisible():
+            self.roles_panel.show()
+            try:
+                scr = self.screen().availableGeometry().width() if self.screen() else 1900
+                target = min(int(scr), 1900)
+                if self.width() < target:
+                    self.resize(target, self.height())
+                self.gen_split.setSizes([940, 390, 340])
+            except Exception:
+                pass
+
+    def hide_roles_panel(self):
+        try:
+            self.roles_panel.hide()
+            self.gen_split.setSizes([1000, 430, 0])
+        except Exception:
+            pass
+
+    def _refresh_roles_panel(self):
+        try:
+            if getattr(self, "roles_panel", None) is not None and self.roles_panel.isVisible():
+                self.roles_panel.refresh()
+        except Exception:
+            pass
+
+    def set_character_enabled(self, project_index, char_index, enabled, refresh_panel=True):
+        try:
+            ch = self.projects[int(project_index)]["characters"][int(char_index)]
+        except Exception:
+            return
+        ch["enabled"] = bool(enabled)
+        self.apply_character_change(int(project_index), refresh_panel=refresh_panel)
+
+    def set_character_count(self, project_index, char_index, count, refresh_panel=True):
+        try:
+            ch = self.projects[int(project_index)]["characters"][int(char_index)]
+        except Exception:
+            return
+        ch["count"] = max(1, min(999, int(count)))
+        self.apply_character_change(int(project_index), refresh_panel=refresh_panel)
+
+    def apply_character_change(self, project_index, refresh_panel=True):
+        try:
+            project_index = int(project_index)
+        except Exception:
+            return
+        # Keep the visible main-interface cards in sync when editing the current project.
+        if project_index == self.pidx:
+            chars = self.projects[project_index].get("characters", [])
+            for i, ch in enumerate(chars):
+                if i < len(self.cards):
+                    self.cards[i].set_enabled(_char_enabled(ch))
+                    self.cards[i].set_count(int(ch.get("count", 1) or 1))
+        try:
+            self.save_config()
+        except Exception:
+            pass
+        self.refresh_queue_list()
+        if refresh_panel:
+            self._refresh_roles_panel()
+
+    def on_card_enabled_changed(self, index, checked):
+        if not (0 <= index < len(self.chars)):
+            return
+        self.chars[index]["enabled"] = bool(checked)
+        if index < len(self.cards):
+            self.cards[index]._apply_enabled_style()
+        try:
+            self.save_config()
+        except Exception:
+            pass
+        self.refresh_queue_list()
+        self._refresh_roles_panel()
+
+    def on_card_count_changed(self, index, count):
+        if not (0 <= index < len(self.chars)):
+            return
+        self.chars[index]["count"] = max(1, min(999, int(count)))
+        try:
+            self.save_config()
+        except Exception:
+            pass
+        self.refresh_queue_list()
+        self._refresh_roles_panel()
+
     # ---------------- 项目队列 ----------------
     def _queue_lora_text(self, project_name):
         try:
@@ -1919,7 +2246,8 @@ class MainWindow(QMainWindow):
     def _project_job_count(self, proj):
         try:
             return sum(max(1, int(c.get("count", 1)))
-                       for c in proj.get("characters", []) if (c.get("prompt") or "").strip())
+                       for c in proj.get("characters", [])
+                       if _char_enabled(c) and (c.get("prompt") or "").strip())
         except Exception:
             return 0
 
@@ -1952,7 +2280,8 @@ class MainWindow(QMainWindow):
             except ValueError:
                 continue
             proj = self.projects[idx]
-            active = sum(1 for c in proj.get("characters", []) if (c.get("prompt") or "").strip())
+            active = sum(1 for c in proj.get("characters", [])
+                         if _char_enabled(c) and (c.get("prompt") or "").strip())
             jobs = self._project_job_count(proj)
             lora = self._queue_lora_text(name)
             text = "[%02d] %s  ·  %d人/%d张  ·  LoRA: %s" % (idx + 1, name, active, jobs, lora)
@@ -2043,6 +2372,10 @@ class MainWindow(QMainWindow):
         self.queue_list.setEnabled(False)
         self.combo.setEnabled(False)
         self.btn_start.setEnabled(False)
+        try:
+            self.roles_panel.setEnabled(False)
+        except Exception:
+            pass
         self.append_log("—— 项目队列开始：%d 个项目%s ——" % (
             len(valid), ("；跳过空项目：" + "、".join(skipped)) if skipped else ""))
         self._start_next_queue_project()
@@ -2096,6 +2429,10 @@ class MainWindow(QMainWindow):
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.btn_force_stop.setEnabled(False)
+        try:
+            self.roles_panel.setEnabled(True)
+        except Exception:
+            pass
         self.lbl_queue_status.setText("队列完成" if ok else "队列已停止")
         self.append_log("—— 项目队列%s ——" % ("完成" if ok else "已停止"))
 
@@ -2130,7 +2467,8 @@ class MainWindow(QMainWindow):
         cur = self.projects[self.pidx]
         cfg["characters"] = [{
             "name": cur["name"], "negative": "",
-            "prompts": [{"prompt": c["prompt"], "negative": c["negative"], "count": c["count"]}
+            "prompts": [{"prompt": c["prompt"], "negative": c["negative"],
+                         "count": c["count"], "enabled": _char_enabled(c)}
                         for c in cur["characters"]],
         }]
         return cfg
@@ -2153,6 +2491,8 @@ class MainWindow(QMainWindow):
         self._force_clear = None
         jobs = []
         for i, ch in enumerate(proj["characters"], 1):
+            if not _char_enabled(ch):
+                continue
             if not ch["prompt"].strip():
                 continue
             cnt = max(1, int(ch["count"]))

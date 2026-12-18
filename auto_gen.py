@@ -241,6 +241,8 @@ def main():
         name = ch.get("name", "人物%d" % (ci + 1))
         ch_neg = ch.get("negative") or cfg["negative"]
         for pi, pr in enumerate(ch.get("prompts", []), 1):
+            if pr.get("enabled", True) is False:
+                continue
             count = 1 if quick else int(pr.get("count", 1))
             neg = pr.get("negative") or ch_neg
             for k in range(1, count + 1):
