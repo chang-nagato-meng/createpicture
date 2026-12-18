@@ -487,12 +487,13 @@ class ImageLookupDialog(QDialog):
         lay.addLayout(r3)
 
         r4 = QHBoxLayout()
-        btn_search = QPushButton("搜索")
-        btn_search.clicked.connect(self.run_search)
-        r4.addWidget(btn_search)
-        btn_clear = QPushButton("清空条件")
-        btn_clear.clicked.connect(self.clear_search)
-        r4.addWidget(btn_clear)
+        self.btn_search = QPushButton("搜索")
+        self.btn_search.setToolTip("至少填写一个条件后才能搜索（避免无条件拉 500 条卡住界面）")
+        self.btn_search.clicked.connect(self.run_search)
+        r4.addWidget(self.btn_search)
+        self.btn_clear = QPushButton("清空条件")
+        self.btn_clear.clicked.connect(self.clear_search)
+        r4.addWidget(self.btn_clear)
         self.btn_refresh = QPushButton("刷新/重建索引")
         self.btn_refresh.setToolTip("扫描当前配置相关的图片目录，按内容去重后重建 SQLite 索引")
         self.btn_refresh.clicked.connect(self.refresh_index)
@@ -524,17 +525,25 @@ class ImageLookupDialog(QDialog):
         lay.addWidget(self.table, 1)
 
         r5 = QHBoxLayout()
-        btn_view = QPushButton("查看详情")
-        btn_view.clicked.connect(self._view_selected)
-        r5.addWidget(btn_view)
-        btn_jump_sel = QPushButton("跳到人物")
-        btn_jump_sel.clicked.connect(self._jump_selected)
-        r5.addWidget(btn_jump_sel)
-        btn_open_sel = QPushButton("打开图片")
-        btn_open_sel.clicked.connect(self._open_selected)
-        r5.addWidget(btn_open_sel)
+        self.btn_view = QPushButton("查看详情")
+        self.btn_view.clicked.connect(self._view_selected)
+        r5.addWidget(self.btn_view)
+        self.btn_jump_sel = QPushButton("跳到人物")
+        self.btn_jump_sel.clicked.connect(self._jump_selected)
+        r5.addWidget(self.btn_jump_sel)
+        self.btn_open_sel = QPushButton("打开图片")
+        self.btn_open_sel.clicked.connect(self._open_selected)
+        r5.addWidget(self.btn_open_sel)
         r5.addStretch(1)
         lay.addLayout(r5)
+        for b in (self.btn_view, self.btn_jump_sel, self.btn_open_sel):
+            b.setEnabled(False)
+        self.table.itemSelectionChanged.connect(self._update_selection_actions)
+        for w in (self.ed_prompt, self.ed_lora, self.ed_seed):
+            w.textChanged.connect(self._update_search_actions)
+        for c in (self.cmb_project, self.cmb_char, self.cmb_model):
+            c.currentTextChanged.connect(self._update_search_actions)
+        self._update_search_actions()
         return tab
 
     # ---------------- index / search ----------------
@@ -587,6 +596,34 @@ class ImageLookupDialog(QDialog):
             self._set_index_label()
             self._fill_filters()
 
+    def _has_search_criteria(self):
+        if self.ed_prompt.text().strip() or self.ed_lora.text().strip() or self.ed_seed.text().strip():
+            return True
+        return bool(self._combo_value(self.cmb_project) or self._combo_value(self.cmb_char)
+                    or self._combo_value(self.cmb_model))
+
+    def _update_search_actions(self, *args):
+        try:
+            self.btn_search.setEnabled(self._has_search_criteria())
+        except Exception:
+            pass
+
+    def _update_selection_actions(self):
+        try:
+            sm = self.table.selectionModel()
+            has = bool(sm and sm.selectedRows())
+            for b in (self.btn_view, self.btn_jump_sel, self.btn_open_sel):
+                b.setEnabled(has)
+        except Exception:
+            pass
+
+    def _clear_results(self):
+        self.results = []
+        self.table.clearSelection()
+        self.table.clearContents()
+        self.table.setRowCount(0)
+        self._update_selection_actions()
+
     def refresh_index(self):
         QApplication.setOverrideCursor(Qt.WaitCursor)
         self.btn_refresh.setEnabled(False)
@@ -603,7 +640,11 @@ class ImageLookupDialog(QDialog):
             QApplication.restoreOverrideCursor()
         self.btn_refresh.setEnabled(True)
         self._reload_index_and_filters()
-        self.run_search()
+        if self._has_search_criteria():
+            self.run_search()
+        else:
+            self._clear_results()
+            self._update_search_actions()
         self.lbl_results.setText("索引完成：扫描 %d 个文件，去重后 %d 张，重复 %d 个，用时 %.1fs" % (
             stats.get("total_files", 0), stats.get("unique_images", 0),
             stats.get("duplicates", 0), stats.get("elapsed", 0)))
@@ -617,6 +658,11 @@ class ImageLookupDialog(QDialog):
         return "" if t in ("", "任意") else t
 
     def run_search(self):
+        self._update_search_actions()
+        if not self._has_search_criteria():
+            self._clear_results()
+            self.lbl_results.setText("请先填写至少一个搜索条件（Prompt / LoRA / Seed / 项目 / 人物 / 模型）")
+            return
         seed_text = self.ed_seed.text().strip()
         if seed_text and not seed_text.isdigit():
             QMessageBox.information(self, "Seed", "Seed 需要填数字，或者留空。")
@@ -638,6 +684,8 @@ class ImageLookupDialog(QDialog):
             QMessageBox.warning(self, "搜索失败", str(e))
             return
         self.results = results
+        self.table.setUpdatesEnabled(False)
+        self.table.clearSelection()
         self.table.setRowCount(len(results))
         for row, r in enumerate(results):
             project_char = []
@@ -661,6 +709,9 @@ class ImageLookupDialog(QDialog):
                 else:
                     item.setToolTip(str(val))
                 self.table.setItem(row, col, item)
+        self.table.setUpdatesEnabled(True)
+        self.table.clearSelection()
+        self._update_selection_actions()
         self.lbl_results.setText("找到 %d 张（索引图库 %d 张；最多显示 500 张）" % (
             len(results), image_library.index_stats(self.db_path).get("total", 0)))
 
@@ -672,7 +723,9 @@ class ImageLookupDialog(QDialog):
         self.chk_exact_lora.setChecked(False)
         for combo in (self.cmb_project, self.cmb_char, self.cmb_model):
             combo.setCurrentIndex(0)
-        self.run_search()
+        self._clear_results()
+        self._update_search_actions()
+        self.lbl_results.setText("已清空条件（至少填一个条件再搜索）")
 
     # ---------------- single image ----------------
     def pick_image(self):

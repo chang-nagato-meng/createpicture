@@ -1297,12 +1297,12 @@ class MainWindow(QMainWindow):
         self.combo.setMinimumWidth(160)
         self.combo.currentIndexChanged.connect(self.on_char_changed)
         top.addWidget(self.combo)
-        btn_add_char = QPushButton("＋项目")
-        btn_add_char.clicked.connect(self.add_char)
-        top.addWidget(btn_add_char)
-        btn_del_char = QPushButton("－项目")
-        btn_del_char.clicked.connect(self.remove_char)
-        top.addWidget(btn_del_char)
+        self.btn_add_project = QPushButton("＋项目")
+        self.btn_add_project.clicked.connect(self.add_char)
+        top.addWidget(self.btn_add_project)
+        self.btn_del_project = QPushButton("－项目")
+        self.btn_del_project.clicked.connect(self.remove_char)
+        top.addWidget(self.btn_del_project)
         btn_rename_project = QPushButton("改名")
         btn_rename_project.setToolTip("修改当前项目的名称（会作为新图的文件名前缀）")
         btn_rename_project.clicked.connect(self.rename_project)
@@ -1755,6 +1755,8 @@ class MainWindow(QMainWindow):
         self.update_lora_label()
         self.save_config()
         self.refresh_queue_list()
+        if self.roles_panel.isVisible():
+            self.roles_panel.set_project(idx)
 
     def load_char(self, idx=None):
         for c in self.cards:
@@ -1828,6 +1830,9 @@ class MainWindow(QMainWindow):
         self._refresh_roles_panel()
 
     def rename_project(self):
+        if self.worker and self.worker.isRunning() and self._current_project_name() == getattr(self, "_run_project", ""):
+            QMessageBox.information(self, "提示", "当前正在运行的项目不能改名；可以先切换查看或改名其他项目。")
+            return
         self.save_ui()
         if not (0 <= self.pidx < len(self.projects)):
             return
@@ -1866,6 +1871,9 @@ class MainWindow(QMainWindow):
 
     def add_char(self):
         # 「＋项目」：新建一个项目，项目内独立跑，不会串到别的项目
+        if self.queue_running or (self.worker and self.worker.isRunning()):
+            QMessageBox.information(self, "提示", "生成/队列运行中不能新增项目；可以先切换查看或编辑其他项目。")
+            return
         name, ok = QInputDialog.getText(self, "新建项目", "项目名（也会作为文件名前缀）：")
         if not ok or not name.strip():
             return
@@ -1889,6 +1897,9 @@ class MainWindow(QMainWindow):
         self._refresh_roles_panel()
 
     def remove_char(self):
+        if self.queue_running or (self.worker and self.worker.isRunning()):
+            QMessageBox.information(self, "提示", "生成/队列运行中不能删除项目；可以先切换查看或编辑其他项目。")
+            return
         if len(self.projects) <= 1:
             QMessageBox.information(self, "提示", "至少保留一个项目。")
             return
@@ -1979,8 +1990,9 @@ class MainWindow(QMainWindow):
             return 0
 
     def move_prompt_card(self, src, insert_index):
-        if self.worker and self.worker.isRunning():
-            QMessageBox.information(self, "提示", "生成中不能调整人物顺序，请先停止。")
+        if (self.worker and self.worker.isRunning()
+                and self._current_project_name() == getattr(self, "_run_project", "")):
+            QMessageBox.information(self, "提示", "当前正在运行的项目不能调整角色顺序；可以先切换去调整其他项目。")
             return
         if not (0 <= src < len(self.cards)):
             return
@@ -2021,9 +2033,6 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "查图", "打开查图页面失败：\n%s" % e)
 
     def jump_to_character(self, project_index, char_index):
-        if self.worker and self.worker.isRunning():
-            QMessageBox.information(self, "提示", "生成中不能跳转人物，请先停止。")
-            return False
         try:
             project_index = int(project_index)
             char_index = int(char_index)
@@ -2046,6 +2055,8 @@ class MainWindow(QMainWindow):
         if 0 <= char_index < len(self.cards):
             card = self.cards[char_index]
             QTimer.singleShot(100, lambda c=card: self.scroll.ensureWidgetVisible(c, 60, 60))
+        if self.roles_panel.isVisible():
+            self.roles_panel.set_project(project_index)
         self.append_log("已跳转到项目 [%02d] %s / 人物 %d" % (
             project_index + 1, self.projects[project_index]["name"], char_index + 1))
         return True
@@ -2183,8 +2194,6 @@ class MainWindow(QMainWindow):
             return 0
 
     def refresh_queue_list(self):
-        if getattr(self, "queue_running", False):
-            return
         old_order = []
         old_checked = set()
         for i in range(self.queue_list.count()):
@@ -2252,6 +2261,7 @@ class MainWindow(QMainWindow):
             self.lbl_queue_status.setText("已选 %d 个项目 / %d 张" % (len(sel), jobs))
         else:
             self.lbl_queue_status.setText("未选择项目")
+        self.btn_queue_start.setEnabled(bool(sel))
 
     def queue_select_all(self):
         if getattr(self, "queue_running", False):
@@ -2301,14 +2311,12 @@ class MainWindow(QMainWindow):
         self.btn_queue_all.setEnabled(False)
         self.btn_queue_clear.setEnabled(False)
         self.queue_list.setEnabled(False)
-        self.combo.setEnabled(False)
         self.btn_start.setEnabled(False)
-        try:
-            self.roles_panel.setEnabled(False)
-        except Exception:
-            pass
+        self.btn_add_project.setEnabled(False)
+        self.btn_del_project.setEnabled(False)
         self.append_log("—— 项目队列开始：%d 个项目%s ——" % (
             len(valid), ("；跳过空项目：" + "、".join(skipped)) if skipped else ""))
+        self.append_log("队列运行中：可以切换项目查看/编辑其他项目；队列顺序和增删项目已锁定。")
         self._start_next_queue_project()
 
     def _start_next_queue_project(self):
@@ -2340,6 +2348,8 @@ class MainWindow(QMainWindow):
             self._finish_queue(False)
             return
         pname = self.projects[idx]["name"]
+        if self.roles_panel.isVisible():
+            self.roles_panel.set_project(idx)
         self.lbl_queue_status.setText("队列运行中 %d/%d" % (self._queue_pos, len(self._queue_indices)))
         self.append_log("—— 队列 %d/%d：项目 [%02d] %s ——" % (
             self._queue_pos, len(self._queue_indices), idx + 1, pname))
@@ -2356,14 +2366,12 @@ class MainWindow(QMainWindow):
         self.btn_queue_all.setEnabled(True)
         self.btn_queue_clear.setEnabled(True)
         self.queue_list.setEnabled(True)
-        self.combo.setEnabled(True)
+        self.btn_add_project.setEnabled(True)
+        self.btn_del_project.setEnabled(True)
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.btn_force_stop.setEnabled(False)
-        try:
-            self.roles_panel.setEnabled(True)
-        except Exception:
-            pass
+        self.refresh_queue_list()
         self.lbl_queue_status.setText("队列完成" if ok else "队列已停止")
         self.append_log("—— 项目队列%s ——" % ("完成" if ok else "已停止"))
 
@@ -2486,6 +2494,8 @@ class MainWindow(QMainWindow):
         self.btn_stop.setEnabled(True)
         self.btn_force_stop.setEnabled(True)
         self.btn_queue_start.setEnabled(False)
+        self.btn_add_project.setEnabled(False)
+        self.btn_del_project.setEnabled(False)
         self.progress.setRange(0, len(jobs))
         self.progress.setValue(0)
         self.lbl_status.setText("生成中 0/%d" % len(jobs))
@@ -2532,6 +2542,8 @@ class MainWindow(QMainWindow):
         else:
             self.btn_start.setEnabled(True)
             self.btn_queue_start.setEnabled(True)
+            self.btn_add_project.setEnabled(True)
+            self.btn_del_project.setEnabled(True)
 
     def _abort_comfy(self, server):
         try:
