@@ -10,6 +10,7 @@
 - **GUI 批量抽卡**：项目 → 人物卡片（每条含 正/负提示词、数目），支持添加/删除/一键清空
 - **断点续跑**：每完成一张记录进度，重开自动跳过已完成
 - **环境切换**：一个下拉切两套 ComfyUI / checkpoint（示例里的 Animagine XL 4.0 与 WAI-illustrious v17）
+- **LoRA 支持**：GUI 里为每个环境单独选择 LoRA 并设强度，生成时自动在 CheckpointLoader 后串 `LoraLoader`；支持多个叠加
 - **自动启动 ComfyUI**：点开始时连不上会自动拉起对应端的启动脚本并等待就绪
 - **自定义出图目录**：新图从 ComfyUI 输出目录移动到你选的目录，上传成功后还可移动「已同步」
 - **统计计数器**：累计张数 / 今日张数 / 约多少张每小时（按实际生成耗时）
@@ -42,6 +43,10 @@ createpicture\
 3. `复制 配置.example.json 配置.json`，按自己的路径改 `profiles` 里的 `comfy_output` / `start_bat`；
 4. 装 GUI 依赖到便携版 Python：`pip install PySide6`（初筛另需 `rtmlib onnxruntime opencv-python-headless`；上传另需 `playwright`）；
 5. 运行 `python gui.py`（或按 `项目文档.md` §7 用 PyInstaller 打包成单文件 exe）。
+
+### 用 LoRA
+
+把 LoRA 放到 `ComfyUI\ComfyUI\models\loras\`，在 GUI 的「LoRA → 选择...」里勾选并设强度；触发词要自己写进人物提示词。LoRA 按环境分别保存（`配置.json` 的 `profiles[i].loras`）。ComfyUI 官方节点 `LoraLoader` 会被自动串在模型与 CLIP 之间。
 
 ## 模型与许可
 

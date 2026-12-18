@@ -183,3 +183,16 @@ A 能。ComfyUI 和 waifu2x 都是绿色版，整个 createpicture 挪到别的�
   - 配置会自动保存到 createpicture\配置.json，下次打开还在
   - 提示词里「负」留空 = 用配置里的通用负向
   - 中断后重开，勾着「断点续跑」会跳过已完成的图
+
+
+十二、LoRA（2026-12-18 新增）
+--------------------------------
+1. 把 LoRA 文件（.safetensors）放到：
+   C盘版：createpicture\ComfyUI\ComfyUI\models\loras\
+   E盘版：E:\createpicture\ComfyUI\ComfyUI\models\loras\
+2. 界面「LoRA：」行点「选择...」，勾选并设强度（建议 0.6–0.9），确定；
+   每个环境（C/E）的 LoRA 选择分开保存；「清空」可一键取消。
+3. 触发词（trigger words）要你自己写进人物提示词。
+4. 兼容性：WAI-illustrious v17 用 Illustrious / SDXL 版；
+   Animagine XL 4.0 用 SDXL 版；Pony / Anima / Flux / SD1.5 版别混用。
+5. 生成时会自动串 ComfyUI 的 LoraLoader 节点；文件缺失会在日志警告并跳过。

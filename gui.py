@@ -21,9 +21,9 @@ import uuid
 from PySide6.QtCore import Qt, QThread, Signal, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout,
-    QFileDialog, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+    QFrame, QHBoxLayout, QFileDialog, QInputDialog, QLabel, QLineEdit, QMainWindow,
+    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox,
     QVBoxLayout, QWidget,
 )
 
@@ -62,6 +62,7 @@ def default_profiles():
             "output_dir": "",
             "synced_dir": "",
             "start_bat": r"C:\Users\17797\Desktop\createpicture\ComfyUI\run_nvidia_gpu.bat",
+            "loras": [],
         },
         {
             "name": "WAI-illustrious v17（E盘 · 8189）",
@@ -71,6 +72,7 @@ def default_profiles():
             "output_dir": r"E:\createpicture\出图\未同步",
             "synced_dir": r"E:\createpicture\出图\已同步",
             "start_bat": r"E:\createpicture\ComfyUI\run_nvidia_gpu.bat",
+            "loras": [],
         },
     ]
 
@@ -111,6 +113,56 @@ def effective_paths(cfg):
         target = resolve_path(prof.get("output_dir") or prof.get("comfy_output") or "ComfyUI/ComfyUI/output")
         synced = resolve_path(prof.get("synced_dir") or "")
     return comfy_out, target, synced
+
+
+# ---------------- LoRA ----------------
+def profile_lora_dir(prof):
+    """当前环境 ComfyUI 的 LoRA 目录（根据启动脚本/输出目录推导）。"""
+    candidates = []
+    bat = prof.get("start_bat") or default_start_bat(prof)
+    if bat:
+        bat_abs = resolve_path(bat)
+        candidates.append(os.path.join(os.path.dirname(bat_abs), "ComfyUI", "models", "loras"))
+    co = resolve_path(prof.get("comfy_output") or "")
+    if co:
+        candidates.append(os.path.join(os.path.dirname(co), "models", "loras"))
+    for c in candidates:
+        if c and os.path.isdir(c):
+            return c
+    return candidates[0] if candidates else ""
+
+
+def scan_loras(prof):
+    d = profile_lora_dir(prof)
+    if not d or not os.path.isdir(d):
+        return []
+    exts = (".safetensors", ".ckpt", ".pt", ".pth", ".bin")
+    names = []
+    for root, dirs, files in os.walk(d):
+        dirs[:] = [x for x in dirs if not x.startswith(".")]
+        for f in files:
+            if f.lower().endswith(exts):
+                names.append(os.path.relpath(os.path.join(root, f), d).replace("\\", "/"))
+    return sorted(names, key=str.lower)
+
+
+def server_loras(server):
+    try:
+        info = auto_gen.get_json(str(server).rstrip("/") + "/object_info/LoraLoader")
+        node = (info or {}).get("LoraLoader") or {}
+        req = (node.get("input") or {}).get("required") or {}
+        lst = req.get("lora_name") or []
+        if lst and isinstance(lst[0], list):
+            return [str(x) for x in lst[0]]
+    except Exception:
+        pass
+    return []
+
+
+def available_loras(prof):
+    names = set(scan_loras(prof))
+    names.update(server_loras(prof.get("server", "")))
+    return sorted(names, key=str.lower)
 
 
 # ---------------- 出图计数（累计 / 今日 / 效率） ----------------
@@ -199,6 +251,17 @@ def load_base_config():
     if not profs:
         profs = default_profiles()
     cfg["profiles"] = profs
+    # LoRA 列表（挂在每个环境下面，C/E 各自独立）
+    for p in profs:
+        cleaned = []
+        for l in (p.get("loras") or []):
+            if isinstance(l, dict) and str(l.get("name") or "").strip():
+                try:
+                    st = float(l.get("strength", 0.8))
+                except (TypeError, ValueError):
+                    st = 0.8
+                cleaned.append({"name": str(l["name"]).strip(), "strength": st})
+        p["loras"] = cleaned
     if "profile" not in cfg:
         cfg["profile"] = 1 if "8189" in str(cfg.get("server", "")) else 0
     cfg["profile"] = max(0, min(int(cfg.get("profile") or 0), len(profs) - 1))
@@ -316,6 +379,69 @@ class PromptCard(QFrame):
             "negative": self.neg_edit.toPlainText().strip(),
             "count": int(self.spin.value()),
         }
+
+
+class LoraDialog(QDialog):
+    def __init__(self, parent, names, selected, lora_dir=""):
+        super().__init__(parent)
+        self.setWindowTitle("选择 LoRA")
+        self.resize(620, 460)
+        self.rows = []
+        sel = {}
+        for l in selected or []:
+            n = str(l.get("name") or "").strip()
+            if n:
+                try:
+                    sel[n] = float(l.get("strength", 0.8))
+                except (TypeError, ValueError):
+                    sel[n] = 0.8
+        all_names = list(names)
+        for n in sel:
+            if n not in all_names:
+                all_names.append(n)
+        layout = QVBoxLayout(self)
+        tip = QLabel("勾选要启用的 LoRA，并设强度（建议 0.6–0.9）。触发词要写进人物提示词里。\nLoRA 目录：" + (lora_dir or "（未找到）"))
+        tip.setWordWrap(True)
+        layout.addWidget(tip)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        host = QWidget()
+        v = QVBoxLayout(host)
+        v.setContentsMargins(4, 4, 4, 4)
+        v.setSpacing(6)
+        known = set(names)
+        for n in all_names:
+            row = QHBoxLayout()
+            cb = QCheckBox(n)
+            cb.setChecked(n in sel)
+            cb.setToolTip(n if n in known else n + "（未找到文件）")
+            row.addWidget(cb, 1)
+            row.addWidget(QLabel("强度"))
+            sp = QDoubleSpinBox()
+            sp.setRange(0.0, 2.0)
+            sp.setSingleStep(0.05)
+            sp.setDecimals(2)
+            sp.setValue(sel.get(n, 0.8))
+            sp.setFixedWidth(70)
+            row.addWidget(sp)
+            v.addLayout(row)
+            self.rows.append((n, cb, sp))
+        if not all_names:
+            v.addWidget(QLabel("（没有找到 LoRA 文件）"))
+        v.addStretch(1)
+        scroll.setWidget(host)
+        layout.addWidget(scroll, 1)
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        layout.addWidget(btns)
+
+    def result_loras(self):
+        out = []
+        for n, cb, sp in self.rows:
+            if cb.isChecked():
+                out.append({"name": n, "strength": round(float(sp.value()), 2)})
+        return out
 
 
 class GenerateWorker(QThread):
@@ -586,6 +712,19 @@ class MainWindow(QMainWindow):
         top3.addWidget(btn_out_reset)
         root.addLayout(top3)
 
+        lora_row = QHBoxLayout()
+        lora_row.addWidget(QLabel("LoRA："))
+        self.lbl_loras = QLabel("无（未启用）")
+        self.lbl_loras.setWordWrap(True)
+        lora_row.addWidget(self.lbl_loras, 1)
+        btn_lora = QPushButton("选择...")
+        btn_lora.clicked.connect(self.choose_loras)
+        lora_row.addWidget(btn_lora)
+        btn_lora_clear = QPushButton("清空")
+        btn_lora_clear.clicked.connect(self.clear_loras)
+        lora_row.addWidget(btn_lora_clear)
+        root.addLayout(lora_row)
+
         stats_row = QHBoxLayout()
         self.lbl_stats = QLabel("统计加载中...")
         self.lbl_stats.setObjectName("stats")
@@ -646,7 +785,46 @@ class MainWindow(QMainWindow):
         self.refresh_combo()
         self.load_char(0)
         self.update_output_display()
+        self.update_lora_label()
         self.update_stats_label()
+
+    # ---------------- LoRA 选择 ----------------
+    def choose_loras(self):
+        idx = self.model_combo.currentIndex()
+        prof = self.cfg["profiles"][idx]
+        lora_dir = profile_lora_dir(prof)
+        names = available_loras(prof)
+        selected = prof.get("loras") or []
+        if not names and not selected:
+            QMessageBox.information(
+                self, "没有 LoRA",
+                "当前环境没有找到 LoRA 文件。\n\n把 .safetensors 放到：\n%s\n\n放好后重新点「选择...」。" % (lora_dir or "（未找到 LoRA 目录）"))
+            return
+        dlg = LoraDialog(self, names, selected, lora_dir)
+        if dlg.exec() == QDialog.Accepted:
+            prof["loras"] = dlg.result_loras()
+            self.update_lora_label()
+            self.save_config()
+
+    def update_lora_label(self):
+        try:
+            idx = self.model_combo.currentIndex()
+            prof = self.cfg["profiles"][idx]
+            loras = prof.get("loras") or []
+            if loras:
+                self.lbl_loras.setText("、".join(
+                    "%s ×%.2f" % (l.get("name", "?"), float(l.get("strength", 0.8) or 0)) for l in loras))
+            else:
+                self.lbl_loras.setText("无（未启用）")
+            self.lbl_loras.setToolTip(profile_lora_dir(prof) or "")
+        except Exception:
+            pass
+
+    def clear_loras(self):
+        idx = self.model_combo.currentIndex()
+        self.cfg["profiles"][idx]["loras"] = []
+        self.update_lora_label()
+        self.save_config()
 
     def update_stats_label(self):
         try:
@@ -688,6 +866,7 @@ class MainWindow(QMainWindow):
             return
         self.cfg["profile"] = idx
         self.update_output_display()
+        self.update_lora_label()
         self.save_config()
 
     def browse_output(self):
@@ -924,6 +1103,24 @@ class MainWindow(QMainWindow):
                                 "E盘版双击 E:\\createpicture 里的 启动ComfyUI.lnk（8189）。")
             return
 
+        # LoRA：按当前环境校验，缺失的跳过
+        loras_sel = []
+        for l in (prof.get("loras") or []):
+            name = str(l.get("name") or "").strip()
+            if name:
+                try:
+                    st = float(l.get("strength", 0.8))
+                except (TypeError, ValueError):
+                    st = 0.8
+                loras_sel.append({"name": name, "strength": st})
+        if loras_sel:
+            avail = set(available_loras(prof))
+            missing = [l["name"] for l in loras_sel if l["name"] not in avail]
+            if missing:
+                self.append_log("[警告] 当前环境找不到 LoRA，已跳过：%s" % ", ".join(missing))
+                loras_sel = [l for l in loras_sel if l["name"] not in missing]
+        cfg["loras"] = loras_sel
+
         # 出图目录准备
         for d in (comfy_out, target_out):
             try:
@@ -950,6 +1147,8 @@ class MainWindow(QMainWindow):
         self.append_log("模型：%s" % prof.get("name", ""))
         self.append_log("项目：%s" % pname)
         self.append_log("出图目录：%s" % target_out)
+        if loras_sel:
+            self.append_log("LoRA：%s" % "、".join("%s ×%.2f" % (l["name"], l["strength"]) for l in loras_sel))
 
         self.worker = GenerateWorker(cfg, state, jobs, self.stop_event, comfy_out, target_out)
         self.worker.sig_log.connect(self.append_log)

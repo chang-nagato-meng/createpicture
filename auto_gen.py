@@ -69,6 +69,7 @@ def load_config():
     cfg.setdefault("resume", True)
     cfg.setdefault("output_dir", "ComfyUI/ComfyUI/output")
     cfg.setdefault("synced_dir", "")
+    cfg.setdefault("loras", [])   # [{"name": "...safetensors", "strength": 0.8}, ...]
     cfg.setdefault("characters", [])
     cfg.setdefault("upload", {})
     cfg["upload"].setdefault("enabled", True)
@@ -112,7 +113,7 @@ def post_json(url, payload):
 
 
 def build_graph(cfg, prompt, negative, seed, prefix):
-    return {
+    graph = {
         "1": {"class_type": "CheckpointLoaderSimple",
               "inputs": {"ckpt_name": cfg["checkpoint"]}},
         "2": {"class_type": "CLIPTextEncode",
@@ -131,6 +132,36 @@ def build_graph(cfg, prompt, negative, seed, prefix):
         "7": {"class_type": "SaveImage",
               "inputs": {"images": ["6", 0], "filename_prefix": prefix}},
     }
+
+    # LoRA：在 CheckpointLoader 之后、CLIP 编码/KSampler 之前串起来
+    model_ref = ["1", 0]
+    clip_ref = ["1", 1]
+    for i, l in enumerate(cfg.get("loras") or []):
+        name = str(l.get("name") or "").strip()
+        if not name:
+            continue
+        try:
+            strength = float(l.get("strength", 0.8))
+        except (TypeError, ValueError):
+            strength = 0.8
+        nid = str(10 + i)
+        graph[nid] = {
+            "class_type": "LoraLoader",
+            "inputs": {
+                "model": [model_ref[0], model_ref[1]],
+                "clip": [clip_ref[0], clip_ref[1]],
+                "lora_name": name,
+                "strength_model": strength,
+                "strength_clip": strength,
+            },
+        }
+        model_ref = [nid, 0]
+        clip_ref = [nid, 1]
+    if len(graph) > 7:
+        graph["2"]["inputs"]["clip"] = [clip_ref[0], clip_ref[1]]
+        graph["3"]["inputs"]["clip"] = [clip_ref[0], clip_ref[1]]
+        graph["5"]["inputs"]["model"] = [model_ref[0], model_ref[1]]
+    return graph
 
 
 def wait_done(server, prompt_id, timeout=1800):

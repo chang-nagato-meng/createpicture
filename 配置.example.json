@@ -17,7 +17,8 @@
       "comfy_output": "ComfyUI/ComfyUI/output",
       "output_dir": "",
       "synced_dir": "",
-      "start_bat": "ComfyUI/run_nvidia_gpu.bat"
+      "start_bat": "ComfyUI/run_nvidia_gpu.bat",
+      "loras": []
     },
     {
       "name": "WAI-illustrious v17（E盘 · 8189）",
@@ -26,7 +27,8 @@
       "comfy_output": "E:/createpicture/出图/未同步",
       "output_dir": "E:/createpicture/出图/未同步",
       "synced_dir": "E:/createpicture/出图/已同步",
-      "start_bat": "E:/createpicture/ComfyUI/run_nvidia_gpu.bat"
+      "start_bat": "E:/createpicture/ComfyUI/run_nvidia_gpu.bat",
+      "loras": []
     }
   ],
   "profile": 0,
