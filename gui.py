@@ -36,6 +36,7 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 import auto_gen
+from postprocess import PostProcessWindow
 
 auto_gen.BASE = APP_DIR
 auto_gen.CONFIG_PATH = os.path.join(APP_DIR, "配置.json")
@@ -651,6 +652,7 @@ class MainWindow(QMainWindow):
         self.cards = []
         self.worker = None
         self.uploader = None
+        self.post_win = None
         self.stop_event = threading.Event()
         self._loading = False
 
@@ -696,6 +698,13 @@ class MainWindow(QMainWindow):
         self.sp_cfg.setValue(float(self.cfg["cfg"])); self.sp_cfg.setFixedWidth(70)
         top.addWidget(self.sp_cfg)
         top.addStretch(1)
+        self.btn_post = QPushButton("超分")
+        self.btn_post.setCheckable(True)
+        self.btn_post.setToolTip("打开/关闭 图片超分 / AI 分类窗口")
+        self.btn_post.setStyleSheet(
+            "QPushButton:checked { background:#2ea44f; color:white; border-color:#2ea44f; font-weight:bold; }")
+        self.btn_post.toggled.connect(self.toggle_post)
+        top.addWidget(self.btn_post)
         root.addLayout(top)
 
         top2 = QHBoxLayout()
@@ -856,6 +865,30 @@ class MainWindow(QMainWindow):
                 self.lbl_stats.setText("累计已出 %d 张 ｜ 今日 %d 张 ｜ 效率 —" % (total, cnt))
         except Exception:
             pass
+
+    # ---------------- 后处理窗口 ----------------
+    def toggle_post(self, checked):
+        if checked:
+            if self.post_win is None:
+                self.post_win = PostProcessWindow(self, APP_DIR)
+                cur = self.edit_out.text().strip()
+                if cur and os.path.isdir(cur):
+                    self.post_win.load_folder(cur)
+            self.post_win.show()
+            self.post_win.raise_()
+            self.post_win.activateWindow()
+        else:
+            if self.post_win is not None:
+                self.post_win.close()
+
+    def shutdown_post(self):
+        post = getattr(self, "post_win", None)
+        if post is not None:
+            try:
+                post.shutdown()
+                post.close()
+            except Exception:
+                pass
 
     # ---------------- 样式 ----------------
     def apply_style(self):
@@ -1253,6 +1286,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.save_config()
+        post = getattr(self, "post_win", None)
+        if post is not None and post.is_busy():
+            ret = QMessageBox.question(self, "退出", "后处理窗口还在运行，确定停止并退出？")
+            if ret != QMessageBox.Yes:
+                event.ignore()
+                return
         if self.worker and self.worker.isRunning():
             ret = QMessageBox.question(self, "退出", "还在生成中，确定退出？已完成的图会保留。")
             if ret != QMessageBox.Yes:
@@ -1265,6 +1304,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             self.worker.wait(8000)
+        self.shutdown_post()
         event.accept()
 
 

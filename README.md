@@ -11,6 +11,7 @@
 - **断点续跑**：每完成一张记录进度，重开自动跳过已完成
 - **环境切换**：一个下拉切两套 ComfyUI / checkpoint（示例里的 Animagine XL 4.0 与 WAI-illustrious v17）
 - **LoRA 支持**：GUI 里为每个环境单独选择 LoRA 并设强度，生成时自动在 CheckpointLoader 后串 `LoraLoader`；支持多个叠加
+- **后处理窗口**：右上角「超分」开关打开独立窗口——列文件夹图片、DWPose AI 分类（通过/疑似/无法判断）+ 筛选、waifu2x 批量超分（2×/4×/8×、可跳过已有、可把原图移到回收站）
 - **自动启动 ComfyUI**：点开始时连不上会自动拉起对应端的启动脚本并等待就绪
 - **自定义出图目录**：新图从 ComfyUI 输出目录移动到你选的目录，上传成功后还可移动「已同步」
 - **统计计数器**：累计张数 / 今日张数 / 约多少张每小时（按实际生成耗时）
@@ -25,6 +26,7 @@ createpicture\
 ├─ gui.py                 PySide6 图形界面（需打包或直接 python 运行）
 ├─ auto_gen.py            配置 / ComfyUI HTTP API / 断点状态
 ├─ upload_icloud.py       iCloud 网页上传（Playwright，默认停用）
+├─ postprocess.py         超分 / AI 分类 后处理窗口
 ├─ 配置.example.json       配置模板（复制为 配置.json 后改）
 ├─ 项目文档.md             完整项目文档（人 + Agent 交接版）
 ├─ 使用说明.txt
@@ -43,6 +45,13 @@ createpicture\
 3. `复制 配置.example.json 配置.json`，按自己的路径改 `profiles` 里的 `comfy_output` / `start_bat`；
 4. 装 GUI 依赖到便携版 Python：`pip install PySide6`（初筛另需 `rtmlib onnxruntime opencv-python-headless`；上传另需 `playwright`）；
 5. 运行 `python gui.py`（或按 `项目文档.md` §7 用 PyInstaller 打包成单文件 exe）。
+
+### 用后处理窗口（超分 / AI 分类）
+
+主界面右上角「超分」开关打开后：选文件夹 → 自动列出图片（默认全选）→ 可点「AI 分类本文件夹」按 `通过 / 疑似 / 无法判断` 标记并筛选 → 勾选要处理的图 → 设超分次数（每次 2×）、降噪、输出目录 → 开始超分。
+- AI 分类复用 `人体初筛\pose_screen.py` 与 `E:\createpicture\人体初筛\结果\已检查.json` 缓存；仅标记/筛选，不改原图。
+- 超分使用 `waifu2x\waifu2x-ncnn-vulkan.exe`；输出默认在 `<源文件夹>\超分`，文件名 `原名_2x.png` 等。
+- “删除原图”默认关闭，开启后也只会移到 Windows 回收站。
 
 ### 用 LoRA
 
