@@ -705,9 +705,12 @@ class PostProcessWindow(QDialog):
         w = int(f[0]) if f else None
         h = int(f[1]) if f else None
         try:
+            # Do not fold originals that have an upscaled derivative: the whole-library
+            # source must include every image whose actual size matches, including
+            # already-upscaled images (so they can be upscaled again).
             results = image_library.search_images(
                 db_path=db, width=w, height=h, limit=0,
-                prefer_upscaled=True, sort="mtime_desc")
+                prefer_upscaled=False, sort="mtime_desc")
         except Exception as e:
             QMessageBox.warning(self, "全图库", "读取图库失败：\n%s" % e)
             return
