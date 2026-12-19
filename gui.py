@@ -1400,6 +1400,10 @@ class MainWindow(QMainWindow):
         self.edit_out = QLineEdit()
         self.edit_out.setReadOnly(True)
         top3.addWidget(self.edit_out, 1)
+        self.btn_open_out = QPushButton("打开文件夹")
+        self.btn_open_out.setToolTip("在资源管理器中打开当前出图目录（不存在会自动创建）")
+        self.btn_open_out.clicked.connect(self.open_output_folder)
+        top3.addWidget(self.btn_open_out)
         btn_out = QPushButton("选择...")
         btn_out.clicked.connect(self.browse_output)
         top3.addWidget(btn_out)
@@ -1670,6 +1674,10 @@ class MainWindow(QMainWindow):
             QMainWindow, QWidget { background: #f5f5f5; }
             QLabel { font-size: 14px; color: #222; }
             QLabel#title { font-weight: bold; }
+            QCheckBox { font-size: 14px; color: #222; }
+            QCheckBox::indicator { width: 18px; height: 18px; border: 1px solid #b0b0b0; border-radius: 4px; background: #ffffff; }
+            QCheckBox::indicator:hover { border-color: #2ea44f; }
+            QCheckBox::indicator:checked { background: #2ea44f; border: 1px solid #2ea44f; }
             QFrame#card { background: #ffffff; border: 1px solid #d9d9d9; border-radius: 8px; }
             QPlainTextEdit {
                 background: #ffffff; border: 1px solid #cfcfcf; border-radius: 4px;
@@ -1706,6 +1714,22 @@ class MainWindow(QMainWindow):
         self.update_lora_label()
         self.save_config()
         self.refresh_queue_list()
+
+    def open_output_folder(self):
+        try:
+            _comfy, target = effective_paths(self.collect_config())
+        except Exception:
+            target = self.edit_out.text().strip()
+        if not target:
+            QMessageBox.information(self, "打开文件夹", "当前没有设置出图目录。")
+            return
+        try:
+            os.makedirs(target, exist_ok=True)
+        except Exception as e:
+            QMessageBox.warning(self, "打开文件夹", "无法创建目录：\n%s\n\n%s" % (target, e))
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(target)):
+            QMessageBox.warning(self, "打开文件夹", "系统没有打开目录：\n%s" % target)
 
     def browse_output(self):
         start = self.cfg.get("custom_output_dir") or self.edit_out.text() or ""
