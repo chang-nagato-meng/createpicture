@@ -24,7 +24,7 @@ from PySide6.QtGui import QFont, QPixmap, QDesktopServices, QDrag
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFrame, QHBoxLayout, QFileDialog, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
+    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -500,6 +500,10 @@ def _multi_config(proj):
         m["mode"] = "merged"
     else:
         m["mode"] = str(m["mode"]).strip().lower()
+    if str(m.get("compose") or "").strip().lower() not in ("auto", "side", "stack"):
+        m["compose"] = "auto"
+    else:
+        m["compose"] = str(m["compose"]).strip().lower()
     return m
 
 
@@ -1151,6 +1155,24 @@ class ProjectRolesPanel(QWidget):
         self.refresh()
 
 
+class ProjectComboBox(QComboBox):
+    """Project dropdown with right-click -> delete action (two-step confirm in MainWindow)."""
+
+    projectDeleteRequested = Signal(int)
+
+    def contextMenuEvent(self, event):
+        idx = self.indexAt(event.pos())
+        if idx < 0:
+            idx = self.currentIndex()
+        if idx < 0:
+            return
+        menu = QMenu(self)
+        act = menu.addAction("删除项目「%s」…" % self.itemText(idx))
+        chosen = menu.exec(event.globalPos())
+        if chosen == act:
+            self.projectDeleteRequested.emit(int(idx))
+
+
 class QueueListWidget(QListWidget):
     """Queue list with mouse-driven reorder.
 
@@ -1158,12 +1180,15 @@ class QueueListWidget(QListWidget):
     so a row can never be dropped outside and removed, and the drag works regardless of windows.
     """
 
+    projectDeleteRequested = Signal(str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._press_pos = None
         self._press_row = -1
         self._drag_row = -1
         self._dragging = False
+        self.setContextMenuPolicy(Qt.DefaultContextMenu)
         self.setDragEnabled(False)
         self.setAcceptDrops(False)
         self.setDragDropMode(QAbstractItemView.NoDragDrop)
@@ -1197,6 +1222,19 @@ class QueueListWidget(QListWidget):
         self.setCurrentRow(dest)
         self.viewport().update()
         return True
+
+    def contextMenuEvent(self, event):
+        it = self.itemAt(event.pos())
+        if it is None:
+            return
+        name = str(it.data(Qt.UserRole) or "")
+        if not name:
+            return
+        menu = QMenu(self)
+        act = menu.addAction("删除项目「%s」…" % name)
+        chosen = menu.exec(event.globalPos())
+        if chosen == act:
+            self.projectDeleteRequested.emit(name)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -1408,15 +1446,17 @@ class MainWindow(QMainWindow):
         # ---------------- 顶部：人物 & 参数 ----------------
         top = QHBoxLayout()
         top.addWidget(QLabel("项目："))
-        self.combo = QComboBox()
+        self.combo = ProjectComboBox()
         self.combo.setMinimumWidth(160)
+        self.combo.setToolTip("切换项目；右键项目可删除（两步确认）")
         self.combo.currentIndexChanged.connect(self.on_char_changed)
+        self.combo.projectDeleteRequested.connect(self.delete_project_by_index)
         top.addWidget(self.combo)
         self.btn_add_project = QPushButton("＋项目")
         self.btn_add_project.clicked.connect(self.add_char)
         top.addWidget(self.btn_add_project)
         self.btn_add_multi = QPushButton("＋双人")
-        self.btn_add_multi.setToolTip("新建双人项目：左右角色分区、共享场景/负面/LoRA；可加入项目队列")
+        self.btn_add_multi.setToolTip("新建双人项目：左右角色各自写 prompt、共享场景/负面/LoRA；可加入项目队列")
         self.btn_add_multi.clicked.connect(self.add_multi_project)
         top.addWidget(self.btn_add_multi)
         self.btn_del_project = QPushButton("－项目")
@@ -1592,6 +1632,7 @@ class MainWindow(QMainWindow):
         self.btn_queue_start = self.queue_panel.btn_queue_start
         self.btn_queue_stop = self.queue_panel.btn_queue_stop
         self.queue_list.itemClicked.connect(self._on_queue_item_clicked)
+        self.queue_list.projectDeleteRequested.connect(self._on_queue_delete_project)
         self.refresh_queue_list()
 
     # ---------------- LoRA 选择 ----------------
@@ -1946,6 +1987,16 @@ class MainWindow(QMainWindow):
             "合并提示词：场景+左+右合成一条全局 prompt；SFW 实测双人构图更稳。\n"
             "左右分区：原生 ConditioningSetAreaPercentage，实验性，容易把人物裁成特写，默认不推荐。")
         opts.addWidget(self.multi_mode)
+        opts.addSpacing(10)
+        opts.addWidget(QLabel("构图："))
+        self.multi_compose = QComboBox()
+        self.multi_compose.addItem("自动", "auto")
+        self.multi_compose.addItem("左右并排", "side")
+        self.multi_compose.addItem("上下叠放", "stack")
+        self.multi_compose.setToolTip(
+            "合并模式：在 prompt 末尾追加构图提示（左右并排 / 上下叠放）；\n"
+            "分区实验模式：切换左右轴 / 上下轴。上下构图在超宽 21:9 里可能比例更怪，建议配合偏竖画布。")
+        opts.addWidget(self.multi_compose)
         opts.addSpacing(12)
         opts.addWidget(QLabel("张数："))
         self.multi_count = QSpinBox()
@@ -1989,6 +2040,7 @@ class MainWindow(QMainWindow):
         self.multi_split.valueChanged.connect(self.on_multi_changed)
         self.multi_global.valueChanged.connect(self.on_multi_changed)
         self.multi_mode.currentIndexChanged.connect(self.on_multi_mode_changed)
+        self.multi_compose.currentIndexChanged.connect(self.on_multi_changed)
         self.multi_count.valueChanged.connect(self.on_multi_count_changed)
         scroll.setWidget(host)
         return scroll
@@ -2008,6 +2060,8 @@ class MainWindow(QMainWindow):
             self.multi_global.setValue(float(m.get("global_strength", 0.8)))
             mode = "regional" if str(m.get("mode") or "merged") == "regional" else "merged"
             self.multi_mode.setCurrentIndex(max(0, self.multi_mode.findData(mode)))
+            compose = str(m.get("compose") or "auto")
+            self.multi_compose.setCurrentIndex(max(0, self.multi_compose.findData(compose)))
             self._update_multi_mode_ui()
         finally:
             self._multi_loading = False
@@ -2038,6 +2092,7 @@ class MainWindow(QMainWindow):
         m["global_strength"] = round(float(self.multi_global.value()), 2)
         m["region_strength"] = 1.0
         m["mode"] = "regional" if self.multi_mode.currentData() == "regional" else "merged"
+        m["compose"] = str(self.multi_compose.currentData() or "auto")
         return m
 
     def _save_multi_to_project(self):
@@ -2306,6 +2361,7 @@ class MainWindow(QMainWindow):
             "global_strength": 0.8,
             "region_strength": 1.0,
             "mode": "merged",
+            "compose": "auto",
         }
         self.projects.append(proj)
         self.pidx = len(self.projects) - 1
@@ -2321,25 +2377,64 @@ class MainWindow(QMainWindow):
             self.hide_roles_panel()
         self.append_log("已新建双人项目：%s（默认合并提示词；可加入项目队列；分区为实验项）" % name)
 
-    def remove_char(self):
+    def _confirm_delete_project(self, index):
+        """Two-step confirmation for deleting a project (config only; images stay)."""
+        try:
+            index = int(index)
+        except Exception:
+            return False
+        if not (0 <= index < len(self.projects)):
+            return False
+        name = str(self.projects[index].get("name") or "")
+        if not name:
+            return False
+        ret1 = QMessageBox.question(
+            self, "删除项目（1/2）",
+            "确定删除项目「%s」？\n\n"
+            "· 会移除项目配置、队列项、该项目在环境里的 LoRA 记忆\n"
+            "· 已生成的图片文件不会删除\n"
+            "· 删除后此操作不可撤销（可从配置备份恢复）" % name,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ret1 != QMessageBox.Yes:
+            return False
+        ret2 = QMessageBox.question(
+            self, "删除项目（2/2）",
+            "二次确认：真的要删除项目「%s」吗？\n\n"
+            "项目内角色/双人提示词、张数、启用状态与 LoRA 记忆都会从配置中移除；"
+            "图片文件仍在出图目录中。" % name,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        return ret2 == QMessageBox.Yes
+
+    def _delete_project_at(self, index):
+        """Remove one project after confirmation; shared by button, project dropdown and queue menu."""
+        if not (0 <= index < len(self.projects)):
+            return False
         if self.queue_running or (self.worker and self.worker.isRunning()):
             QMessageBox.information(self, "提示", "生成/队列运行中不能删除项目；可以先切换查看或编辑其他项目。")
-            return
+            return False
         if len(self.projects) <= 1:
             QMessageBox.information(self, "提示", "至少保留一个项目。")
-            return
-        name = self.projects[self.pidx]["name"]
-        ret = QMessageBox.question(self, "删除项目", "确定删除项目「%s」及其全部人物？" % name)
-        if ret != QMessageBox.Yes:
-            return
-        self.save_ui()
-        removed_idx = self.pidx
-        del self.projects[self.pidx]
+            return False
+        if not self._confirm_delete_project(index):
+            return False
+        old_pidx = self.pidx
+        name = self.projects[index]["name"]
+        try:
+            self.save_ui()
+        except Exception:
+            pass
+        del self.projects[index]
         for prof in self.cfg["profiles"]:
             (prof.get("project_loras") or {}).pop(name, None)
-        self.pidx = max(0, self.pidx - 1)
+        if index < old_pidx:
+            self.pidx = old_pidx - 1
+        elif index == old_pidx:
+            self.pidx = min(index, len(self.projects) - 1)
+        else:
+            self.pidx = old_pidx
+        self.pidx = max(0, min(self.pidx, len(self.projects) - 1))
         self.cfg["project"] = self.pidx
-        self.chars = self.projects[self.pidx]["characters"]
+        self.chars = self.projects[self.pidx].get("characters", [])
         self._load_project_lora(int(self.model_combo.currentIndex()))
         self.refresh_combo()
         self.load_char()
@@ -2350,13 +2445,23 @@ class MainWindow(QMainWindow):
             if _is_multi_project(self.projects[self.pidx]):
                 self.hide_roles_panel()
             else:
-                sel = self.roles_panel.project_index
-                if sel == removed_idx:
+                try:
                     self.roles_panel.set_project(self.pidx)
-                elif sel > removed_idx:
-                    self.roles_panel.set_project(sel - 1)
-                else:
-                    self.roles_panel.refresh()
+                except Exception:
+                    self.hide_roles_panel()
+        self.append_log("已删除项目：%s（图片文件保留）" % name)
+        return True
+
+    def delete_project_by_index(self, index):
+        return self._delete_project_at(index)
+
+    def remove_char(self):
+        self._delete_project_at(self.pidx)
+
+    def _on_queue_delete_project(self, name):
+        names = [str(p.get("name") or "") for p in self.projects]
+        if name in names:
+            self._delete_project_at(names.index(name))
 
     def clear_project_progress(self, prof_name, proj_name):
         try:
@@ -3036,10 +3141,11 @@ class MainWindow(QMainWindow):
         if is_multi:
             mlog = _multi_config(proj)
             mode_txt = "左右分区（实验）" if str(mlog.get("mode") or "merged") == "regional" else "合并提示词"
-            self.append_log("双人：左 %s / 右 %s；布局 %s；左区 %d%%；场景权重 %.2f；共享 LoRA" % (
+            compose_txt = {"side": "左右并排", "stack": "上下叠放"}.get(str(mlog.get("compose") or "auto"), "自动")
+            self.append_log("双人：左 %s / 右 %s；布局 %s；构图 %s；左区 %d%%；场景权重 %.2f；共享 LoRA" % (
                 (mlog.get("left") or {}).get("name") or "角色A",
                 (mlog.get("right") or {}).get("name") or "角色B",
-                mode_txt,
+                mode_txt, compose_txt,
                 int(round(float(mlog.get("split", 0.5)) * 100)),
                 float(mlog.get("global_strength", 0.8))))
         if loras_sel:
@@ -3094,6 +3200,7 @@ class MainWindow(QMainWindow):
             self.btn_start.setEnabled(True)
             self.btn_queue_start.setEnabled(True)
             self.btn_add_project.setEnabled(True)
+            self.btn_add_multi.setEnabled(True)
             self.btn_del_project.setEnabled(True)
 
     def _abort_comfy(self, server):

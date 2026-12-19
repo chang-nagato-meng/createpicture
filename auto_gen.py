@@ -161,8 +161,18 @@ def build_multi_graph(cfg, multi, seed, prefix):
     rprompt = str(right.get("prompt") or "").strip()
     negative = str(m.get("negative") or cfg.get("negative") or "").strip()
     merged_prompt = ", ".join(p for p in (scene, lprompt, rprompt) if p)
+    compose = str(m.get("compose") or "auto").strip().lower()
     if str(m.get("mode") or "merged").strip().lower() != "regional":
+        # Composition hint for merged mode (never a hard region; just prompt guidance).
+        hint = ""
+        if compose == "side":
+            hint = "side-by-side"
+        elif compose == "stack":
+            hint = "one on top of the other, stacked, top and bottom"
+        if hint:
+            merged_prompt = (merged_prompt + ", " + hint) if merged_prompt else hint
         return build_graph(cfg, merged_prompt, negative, seed, prefix)
+    stack = (compose == "stack")
     split = float(m.get("split", 0.5) or 0.5)
     split = max(0.2, min(0.8, split))
     g_strength = float(m.get("global_strength", 0.8) if m.get("global_strength") is not None else 0.8)
@@ -193,14 +203,17 @@ def build_multi_graph(cfg, multi, seed, prefix):
         "20": {"class_type": "ConditioningSetAreaPercentage",
                "inputs": {"conditioning": ["2", 0], "width": 1.0, "height": 1.0,
                           "x": 0.0, "y": 0.0, "strength": g_strength}},
-        # Left character: [0, split) horizontally.
+        # Left/top character; right/bottom character (axis follows compose=side|stack).
         "21": {"class_type": "ConditioningSetAreaPercentage",
-               "inputs": {"conditioning": ["4", 0], "width": split, "height": 1.0,
-                          "x": 0.0, "y": 0.0, "strength": r_strength}},
-        # Right character: [split, 1).
+               "inputs": ({"conditioning": ["4", 0], "width": 1.0, "height": split,
+                           "x": 0.0, "y": 0.0, "strength": r_strength} if stack else
+                          {"conditioning": ["4", 0], "width": split, "height": 1.0,
+                           "x": 0.0, "y": 0.0, "strength": r_strength})},
         "22": {"class_type": "ConditioningSetAreaPercentage",
-               "inputs": {"conditioning": ["5", 0], "width": round(1.0 - split, 4),
-                          "height": 1.0, "x": split, "y": 0.0, "strength": r_strength}},
+               "inputs": ({"conditioning": ["5", 0], "width": 1.0, "height": round(1.0 - split, 4),
+                           "x": 0.0, "y": split, "strength": r_strength} if stack else
+                          {"conditioning": ["5", 0], "width": round(1.0 - split, 4),
+                           "height": 1.0, "x": split, "y": 0.0, "strength": r_strength})},
         "23": {"class_type": "ConditioningCombine",
                "inputs": {"conditioning_1": ["20", 0], "conditioning_2": ["21", 0]}},
         "24": {"class_type": "ConditioningCombine",
