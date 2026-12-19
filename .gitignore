@@ -25,3 +25,6 @@ batch_gen.py.bak*
 LoRA备注.json
 LoRA预览.json
 LoRA预览/
+
+# 人体初筛 / AI 分类运行结果（含真实图片/文件名，不进 Git）
+人体初筛/结果/

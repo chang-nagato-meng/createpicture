@@ -69,6 +69,7 @@ class ImageViewerDialog(QDialog):
         self.fit_mode = True
         self.zoom = 1.0
         self._display_scale = 1.0
+        self.deleted_paths = []
         self.setWindowTitle("看图")
         self.resize(1280, 850)
         self.setWindowFlags(self.windowFlags() | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint)
@@ -103,6 +104,11 @@ class ImageViewerDialog(QDialog):
         self.btn_sys = QPushButton("用系统看图器打开")
         self.btn_sys.clicked.connect(self.open_system)
         top.addWidget(self.btn_sys)
+        self.btn_del = QPushButton("删除")
+        self.btn_del.setToolTip("删除当前图片（Delete 键）：移到回收站，连同同名 JSON；只删当前这一张")
+        self.btn_del.setStyleSheet("color: #d93025; font-weight: bold;")
+        self.btn_del.clicked.connect(self.delete_current)
+        top.addWidget(self.btn_del)
         self.btn_close = QPushButton("关闭")
         self.btn_close.clicked.connect(self.accept)
         top.addWidget(self.btn_close)
@@ -134,6 +140,9 @@ class ImageViewerDialog(QDialog):
         self._sc_esc = QShortcut(QKeySequence(Qt.Key_Escape), self)
         self._sc_esc.setContext(Qt.WindowShortcut)
         self._sc_esc.activated.connect(self.accept)
+        self._sc_del = QShortcut(QKeySequence(Qt.Key_Delete), self)
+        self._sc_del.setContext(Qt.WindowShortcut)
+        self._sc_del.activated.connect(self.delete_current)
 
     def keyPressEvent(self, event):
         key = event.key()
@@ -141,6 +150,8 @@ class ImageViewerDialog(QDialog):
             self.prev_image()
         elif key == Qt.Key_Right:
             self.next_image()
+        elif key == Qt.Key_Delete:
+            self.delete_current()
         elif key == Qt.Key_Escape:
             self.accept()
         elif key in (Qt.Key_Plus, Qt.Key_Equal):
@@ -215,8 +226,10 @@ class ImageViewerDialog(QDialog):
             self.btn_actual.setEnabled(False)
             self.btn_zoom_in.setEnabled(False)
             self.btn_zoom_out.setEnabled(False)
+            self.btn_del.setEnabled(False)
             return
         p = self.paths[self.index]
+        self.btn_del.setEnabled(True)
         self._pix = QPixmap(p)
         self.btn_prev.setEnabled(self.index > 0)
         self.btn_next.setEnabled(self.index < len(self.paths) - 1)
@@ -284,6 +297,50 @@ class ImageViewerDialog(QDialog):
         if self.paths and self.index < len(self.paths) - 1:
             self.index += 1
             self._show_current()
+
+    def delete_current(self):
+        """Move the current image (+ its sidecar) to the Recycle Bin, then show the next one."""
+        if not self.paths or not (0 <= self.index < len(self.paths)):
+            return
+        p = self.paths[self.index]
+        name = os.path.basename(p)
+        ret = QMessageBox.question(
+            self, "删除图片",
+            "把当前图片移到回收站？\n\n%s\n\n"
+            "· 同名 .json sidecar 会一起移走\n"
+            "· 只删当前这一张，不删除关联的原图/超分图\n"
+            "· 误删可从 Windows 回收站恢复" % name,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ret != QMessageBox.Yes:
+            return
+        side = image_meta.sidecar_path(p)
+        side_present = os.path.exists(side)
+        try:
+            if os.path.exists(p) and not QFile.moveToTrash(p):
+                QMessageBox.warning(self, "删除失败", "图片未能移到回收站：\n%s" % p)
+                return
+        except Exception as e:
+            QMessageBox.warning(self, "删除失败", "删除图片失败：\n%s\n\n%s" % (p, e))
+            return
+        side_failed = False
+        if side_present and os.path.exists(side):
+            try:
+                if not QFile.moveToTrash(side):
+                    side_failed = True
+            except Exception:
+                side_failed = True
+        self.deleted_paths.append(p)
+        old_index = self.index
+        self.paths.pop(old_index)
+        if not self.paths:
+            self.accept()
+            return
+        self.index = min(old_index, len(self.paths) - 1)
+        self._show_current()
+        if side_failed:
+            QMessageBox.warning(
+                self, "删除图片",
+                "图片已移走，但同名 JSON 未能移到回收站：\n%s\n\n之后可用图库页的“清理孤立JSON”处理。" % side)
 
     def open_system(self):
         if self.paths and 0 <= self.index < len(self.paths):
@@ -1014,6 +1071,17 @@ class ImageLookupDialog(QDialog):
             return
         dlg = ImageViewerDialog(self, paths, idx, projects=self._cfg().get("projects") or [])
         dlg.exec()
+        if dlg.deleted_paths:
+            try:
+                image_library.prune_missing(self.db_path)
+            except Exception:
+                pass
+            if dlg.paths:
+                self.inspect_path(dlg.paths[min(dlg.index, len(dlg.paths) - 1)])
+            else:
+                self.current_path = ""
+                self.tabs.setCurrentIndex(1)
+                self.run_search()
 
     def jump_current(self):
         if not self.matches:
@@ -1066,6 +1134,11 @@ class ImageLookupDialog(QDialog):
         dlg = ImageViewerDialog(self, paths or [p], idx,
                                 projects=self._cfg().get("projects") or [])
         dlg.exec()
+        if dlg.deleted_paths:
+            try:
+                self.run_search()
+            except Exception:
+                pass
 
     # ---------------- drag/drop ----------------
     @staticmethod

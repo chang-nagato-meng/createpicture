@@ -1193,6 +1193,9 @@ class ProjectQueuePanel(QWidget):
         self.setStyleSheet(
             "QWidget#queuePanel { background: #f2f3f5; border-left: 1px solid #d8d8d8; }"
             "QLabel#hint { color: #555; } QLabel#qtitle { font-size: 15px; font-weight: bold; color: #222; }"
+            "QLabel#qprog { color: #444; font-size: 12px; }"
+            "QProgressBar { border: 1px solid #c8c8c8; border-radius: 5px; background: #ffffff; text-align: center; height: 16px; font-size: 11px; color: #333; }"
+            "QProgressBar::chunk { background: #2f7bd6; border-radius: 4px; }"
             "QFrame#queueBox { border: 1px solid #d8d8d8; border-radius: 6px; background: #fafafa; }"
             "QListWidget { background: #ffffff; border: 1px solid #d8d8d8; border-radius: 4px; outline: 0; }"
             "QListWidget::item { padding: 5px 4px; border-radius: 4px; }"
@@ -1249,6 +1252,17 @@ class ProjectQueuePanel(QWidget):
         self.queue_list.setToolTip("勾选要连续跑的项目；按住条目上下拖动可调整顺序")
         self.queue_list.itemChanged.connect(win._on_queue_item_changed)
         qlay.addWidget(self.queue_list, 1)
+        self.lbl_queue_progress = QLabel("全队列：未选择")
+        self.lbl_queue_progress.setObjectName("qprog")
+        self.lbl_queue_progress.setToolTip("全队列进度：所有勾选项目的总张数；运行中按项目累计")
+        qlay.addWidget(self.lbl_queue_progress)
+        self.queue_progress = QProgressBar()
+        self.queue_progress.setRange(0, 1)
+        self.queue_progress.setValue(0)
+        self.queue_progress.setFormat("%p%")
+        self.queue_progress.setMinimumHeight(18)
+        self.queue_progress.setToolTip("全队列进度：所有勾选项目的总张数；运行中按项目累计")
+        qlay.addWidget(self.queue_progress)
         lay.addWidget(box, 1)
         tip = QLabel("中间分隔条可左右拖动，调整队列宽度；队列顺序只在本次打开有效。")
         tip.setObjectName("hint")
@@ -1275,6 +1289,11 @@ class MainWindow(QMainWindow):
         self._queue_pos = 0
         self._queue_loading = False
         self._queue_abort = False
+        self._queue_base_done = 0
+        self._queue_current_total = 0
+        self._queue_current_done = 0
+        self._queue_last_done = 0
+        self._queue_last_total = 0
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -1496,6 +1515,8 @@ class MainWindow(QMainWindow):
         self.update_stats_label()
         self.queue_list = self.queue_panel.queue_list
         self.lbl_queue_status = self.queue_panel.lbl_queue_status
+        self.queue_progress = self.queue_panel.queue_progress
+        self.lbl_queue_progress = self.queue_panel.lbl_queue_progress
         self.btn_queue_all = self.queue_panel.btn_queue_all
         self.btn_queue_clear = self.queue_panel.btn_queue_clear
         self.btn_queue_start = self.queue_panel.btn_queue_start
@@ -2253,6 +2274,27 @@ class MainWindow(QMainWindow):
         except Exception:
             return 0
 
+    def _queue_remaining_job_count(self):
+        """Queued jobs in projects after the currently running one (not yet started)."""
+        total = 0
+        for i in self._queue_indices[self._queue_pos:]:
+            if 0 <= i < len(self.projects):
+                total += self._project_job_count(self.projects[i])
+        return total
+
+    def _set_queue_progress(self, done, total, label=None):
+        try:
+            total = max(0, int(total or 0))
+            done = max(0, min(int(done or 0), total))
+            self._queue_last_done = done
+            self._queue_last_total = total
+            self.queue_progress.setRange(0, total if total else 1)
+            self.queue_progress.setValue(done if total else 0)
+            if label is not None:
+                self.lbl_queue_progress.setText(label)
+        except Exception:
+            pass
+
     def refresh_queue_list(self):
         old_order = []
         old_checked = set()
@@ -2319,8 +2361,10 @@ class MainWindow(QMainWindow):
         jobs = sum(self._project_job_count(self.projects[i]) for i in sel)
         if sel:
             self.lbl_queue_status.setText("已选 %d 个项目 / %d 张" % (len(sel), jobs))
+            self._set_queue_progress(0, jobs, "全队列：0/%d（未开始）" % jobs)
         else:
             self.lbl_queue_status.setText("未选择项目")
+            self._set_queue_progress(0, 0, "全队列：未选择")
         self.btn_queue_start.setEnabled(bool(sel))
 
     def queue_select_all(self):
@@ -2364,6 +2408,11 @@ class MainWindow(QMainWindow):
             return
         self._queue_indices = valid
         self._queue_pos = 0
+        self._queue_base_done = 0
+        self._queue_current_total = 0
+        self._queue_current_done = 0
+        total_jobs = sum(self._project_job_count(self.projects[i]) for i in valid)
+        self._set_queue_progress(0, total_jobs, "全队列：0/%d（准备中）" % total_jobs)
         self.queue_running = True
         self._queue_abort = False
         self.btn_queue_start.setEnabled(False)
@@ -2411,16 +2460,30 @@ class MainWindow(QMainWindow):
         if self.roles_panel.isVisible():
             self.roles_panel.set_project(idx)
         self.lbl_queue_status.setText("队列运行中 %d/%d" % (self._queue_pos, len(self._queue_indices)))
+        self._queue_current_total = self._project_job_count(self.projects[idx])
+        self._queue_current_done = 0
+        qtotal = self._queue_base_done + self._queue_current_total + self._queue_remaining_job_count()
+        self._set_queue_progress(
+            self._queue_base_done, qtotal,
+            "全队列：%d/%d（第 %d/%d 个项目）" % (
+                self._queue_base_done, qtotal, self._queue_pos, len(self._queue_indices)))
         self.append_log("—— 队列 %d/%d：项目 [%02d] %s ——" % (
             self._queue_pos, len(self._queue_indices), idx + 1, pname))
         if not self.start_run():
             self._finish_queue(False)
 
     def _finish_queue(self, ok):
+        final_done = self._queue_last_done
+        final_total = self._queue_last_total
+        if ok:
+            final_done = final_total
         self.queue_running = False
         self._queue_abort = False
         self._queue_indices = []
         self._queue_pos = 0
+        self._queue_base_done = 0
+        self._queue_current_total = 0
+        self._queue_current_done = 0
         self.btn_queue_start.setEnabled(True)
         self.btn_queue_stop.setEnabled(False)
         self.btn_queue_all.setEnabled(True)
@@ -2433,6 +2496,10 @@ class MainWindow(QMainWindow):
         self.btn_force_stop.setEnabled(False)
         self.refresh_queue_list()
         self.lbl_queue_status.setText("队列完成" if ok else "队列已停止")
+        self._set_queue_progress(
+            final_done, final_total,
+            ("全队列：完成 %d/%d" % (final_done, final_total)) if ok
+            else ("全队列：已停止 %d/%d" % (final_done, final_total)))
         self.append_log("—— 项目队列%s ——" % ("完成" if ok else "已停止"))
 
     def stop_queue(self):
@@ -2577,6 +2644,15 @@ class MainWindow(QMainWindow):
         self.progress.setValue(idx)
         self.lbl_status.setText("生成中 %d/%d" % (idx, total))
         self.update_stats_label()
+        if getattr(self, "queue_running", False):
+            self._queue_current_done = idx
+            self._queue_current_total = total
+            qdone = self._queue_base_done + idx
+            qtotal = self._queue_base_done + total + self._queue_remaining_job_count()
+            self._set_queue_progress(
+                qdone, qtotal,
+                "全队列：%d/%d（第 %d/%d 个项目）" % (
+                    qdone, qtotal, self._queue_pos, len(self._queue_indices)))
 
     def on_generated(self, completed, files):
         force_clear = getattr(self, "_force_clear", None)
@@ -2598,6 +2674,9 @@ class MainWindow(QMainWindow):
             return
 
         if getattr(self, "queue_running", False):
+            self._queue_base_done += max(0, int(self._queue_current_total or self.progress.value() or 0))
+            self._queue_current_total = 0
+            self._queue_current_done = 0
             QTimer.singleShot(80, self._start_next_queue_project)
         else:
             self.btn_start.setEnabled(True)
