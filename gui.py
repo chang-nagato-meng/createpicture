@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFrame, QHBoxLayout, QFileDialog, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QScrollArea, QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
+    QPushButton, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
 )
 
 if getattr(sys, "frozen", False):
@@ -452,6 +452,64 @@ def _char_enabled(ch):
     return bool(v)
 
 
+MULTI_DEFAULT_NEGATIVE = (
+    "feature mixing, features bleeding between characters, mixed hair colors, swapped outfits, "
+    "3girls, multiple girls, crowd, bad anatomy, bad hands, extra fingers, missing fingers")
+
+
+def _is_multi_project(proj):
+    if not isinstance(proj, dict):
+        return False
+    return str(proj.get("kind") or "").strip().lower() == "multi" or isinstance(proj.get("multi"), dict)
+
+
+def _multi_config(proj):
+    """Normalize a multi project's config dict in place; safe for legacy/missing fields."""
+    if not isinstance(proj, dict):
+        return {}
+    m = proj.get("multi")
+    if not isinstance(m, dict):
+        m = {}
+        proj["multi"] = m
+    m.setdefault("scene", "2girls, yuri, ")
+    m.setdefault("negative", MULTI_DEFAULT_NEGATIVE)
+    for side, default_name in (("left", "角色A"), ("right", "角色B")):
+        sd = m.get(side)
+        if not isinstance(sd, dict):
+            sd = {}
+            m[side] = sd
+        sd.setdefault("name", default_name)
+        sd.setdefault("prompt", "")
+    try:
+        m["count"] = max(1, min(99, int(m.get("count", 1) or 1)))
+    except Exception:
+        m["count"] = 1
+    try:
+        m["split"] = max(0.2, min(0.8, float(m.get("split", 0.5))))
+    except Exception:
+        m["split"] = 0.5
+    try:
+        m["global_strength"] = max(0.0, min(2.0, float(m.get("global_strength", 0.8))))
+    except Exception:
+        m["global_strength"] = 0.8
+    try:
+        m["region_strength"] = max(0.0, min(2.0, float(m.get("region_strength", 1.0))))
+    except Exception:
+        m["region_strength"] = 1.0
+    if str(m.get("mode") or "").strip().lower() not in ("merged", "regional"):
+        m["mode"] = "merged"
+    else:
+        m["mode"] = str(m["mode"]).strip().lower()
+    return m
+
+
+def _multi_job_count(proj):
+    m = _multi_config(proj)
+    if not (str(m["left"].get("prompt") or "").strip() and str(m["right"].get("prompt") or "").strip()):
+        return 0
+    return max(1, int(m.get("count", 1) or 1))
+
+
 class PromptCard(QFrame):
     def __init__(self, win, index, data):
         super().__init__()
@@ -832,7 +890,10 @@ class GenerateWorker(QThread):
                         continue
 
             seed = random.randint(1, 2 ** 31 - 1)
-            graph = auto_gen.build_graph(cfg, j["prompt"], j["negative"], seed, j["prefix"])
+            if j.get("multi"):
+                graph = auto_gen.build_multi_graph(cfg, j["multi"], seed, j["prefix"])
+            else:
+                graph = auto_gen.build_graph(cfg, j["prompt"], j["negative"], seed, j["prefix"])
             try:
                 resp = auto_gen.post_json(server + "/prompt", {"prompt": graph, "client_id": client_id})
             except Exception as e:
@@ -1215,7 +1276,7 @@ class ProjectQueuePanel(QWidget):
         self.lbl_queue_status.setStyleSheet("color: #666;")
         head.addWidget(self.lbl_queue_status, 1)
         lay.addLayout(head)
-        hint = QLabel("勾选=项目参与队列；按住条目上下拖动排序；点项目行可在右侧改角色张数/是否参与。日志在主窗口。")
+        hint = QLabel("勾选=项目参与队列；按住条目上下拖动排序；普通项目点行可在右侧改角色张数/是否参与；双人项目直接用编辑器。日志在主窗口。")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
@@ -1294,6 +1355,7 @@ class MainWindow(QMainWindow):
         self._queue_current_done = 0
         self._queue_last_done = 0
         self._queue_last_total = 0
+        self._multi_loading = False
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -1353,6 +1415,10 @@ class MainWindow(QMainWindow):
         self.btn_add_project = QPushButton("＋项目")
         self.btn_add_project.clicked.connect(self.add_char)
         top.addWidget(self.btn_add_project)
+        self.btn_add_multi = QPushButton("＋双人")
+        self.btn_add_multi.setToolTip("新建双人项目：左右角色分区、共享场景/负面/LoRA；可加入项目队列")
+        self.btn_add_multi.clicked.connect(self.add_multi_project)
+        top.addWidget(self.btn_add_multi)
         self.btn_del_project = QPushButton("－项目")
         self.btn_del_project.clicked.connect(self.remove_char)
         top.addWidget(self.btn_del_project)
@@ -1461,15 +1527,19 @@ class MainWindow(QMainWindow):
         self.cards_layout.setSpacing(10)
         self.cards_layout.addStretch(1)
         self.scroll.setWidget(self.cards_host)
-        root.addWidget(self.scroll, 1)
+        self.multi_scroll = self._build_multi_editor()
+        self.editor_stack = QStackedWidget()
+        self.editor_stack.addWidget(self.scroll)
+        self.editor_stack.addWidget(self.multi_scroll)
+        root.addWidget(self.editor_stack, 1)
 
         add_row = QHBoxLayout()
-        btn_add_prompt = QPushButton("＋ 添加人物")
-        btn_add_prompt.clicked.connect(self.add_prompt)
-        add_row.addWidget(btn_add_prompt)
-        btn_clear = QPushButton("一键清空")
-        btn_clear.clicked.connect(self.clear_current)
-        add_row.addWidget(btn_clear)
+        self.btn_add_prompt = QPushButton("＋ 添加人物")
+        self.btn_add_prompt.clicked.connect(self.add_prompt)
+        add_row.addWidget(self.btn_add_prompt)
+        self.btn_clear = QPushButton("一键清空")
+        self.btn_clear.clicked.connect(self.clear_current)
+        add_row.addWidget(self.btn_clear)
         add_row.addStretch(1)
         root.addLayout(add_row)
 
@@ -1811,12 +1881,219 @@ class MainWindow(QMainWindow):
         self.append_log("[错误] 找不到 ComfyUI 启动脚本：%s" % (bat or "（未配置）"))
         return False
 
+    # ---------------- 双人项目编辑器 ----------------
+    def _build_multi_editor(self):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        host = QWidget()
+        lay = QVBoxLayout(host)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(8)
+
+        hint = QLabel(
+            "双人项目：左/右角色各自写提示词，共享场景与负面；上方 LoRA 按钮选共享 LoRA。"
+            "默认“合并提示词”= 场景+左+右合成一条全局 prompt（SFW 实测构图最稳）；"
+            "“左右分区”是原生区域条件实验项，容易裁成特写，默认不推荐。"
+            "Phase 1 不支持每角色独立 LoRA；三人以上不承诺；本项目可加入队列混跑。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #555; background: #eef5ff; border: 1px solid #cfe3ff; border-radius: 6px; padding: 8px;")
+        lay.addWidget(hint)
+
+        lay.addWidget(QLabel("共享场景 / 动作（全局，建议以 2girls, yuri, 互动动作 开头）："))
+        self.multi_scene = QPlainTextEdit()
+        self.multi_scene.setPlaceholderText("例：2girls, yuri, holding hands, looking at each other, bedroom, ...")
+        self.multi_scene.setFixedHeight(70)
+        lay.addWidget(self.multi_scene)
+
+        cols = QHBoxLayout()
+        cols.setSpacing(10)
+        for side, title in (("left", "左角色"), ("right", "右角色")):
+            box = QVBoxLayout()
+            box.setSpacing(4)
+            name_row = QHBoxLayout()
+            name_row.addWidget(QLabel(title + "名："))
+            name_edit = QLineEdit()
+            name_edit.setPlaceholderText("角色A" if side == "left" else "角色B")
+            name_row.addWidget(name_edit, 1)
+            box.addLayout(name_row)
+            prompt_edit = QPlainTextEdit()
+            prompt_edit.setPlaceholderText(
+                ("左" if side == "left" else "右") + "角色的身份 tag + 外观/服装/表情/动作（只写这一个人）")
+            prompt_edit.setFixedHeight(135)
+            box.addWidget(prompt_edit)
+            cols.addLayout(box, 1)
+            if side == "left":
+                self.multi_left_name = name_edit
+                self.multi_left_prompt = prompt_edit
+            else:
+                self.multi_right_name = name_edit
+                self.multi_right_prompt = prompt_edit
+        lay.addLayout(cols)
+
+        lay.addWidget(QLabel("共享负面（留空则用配置里的通用负向）："))
+        self.multi_negative = QPlainTextEdit()
+        self.multi_negative.setPlaceholderText(MULTI_DEFAULT_NEGATIVE)
+        self.multi_negative.setFixedHeight(62)
+        lay.addWidget(self.multi_negative)
+
+        opts = QHBoxLayout()
+        opts.addWidget(QLabel("布局："))
+        self.multi_mode = QComboBox()
+        self.multi_mode.addItem("合并提示词（推荐）", "merged")
+        self.multi_mode.addItem("左右分区（实验）", "regional")
+        self.multi_mode.setToolTip(
+            "合并提示词：场景+左+右合成一条全局 prompt；SFW 实测双人构图更稳。\n"
+            "左右分区：原生 ConditioningSetAreaPercentage，实验性，容易把人物裁成特写，默认不推荐。")
+        opts.addWidget(self.multi_mode)
+        opts.addSpacing(12)
+        opts.addWidget(QLabel("张数："))
+        self.multi_count = QSpinBox()
+        self.multi_count.setRange(1, 99)
+        self.multi_count.setValue(1)
+        self.multi_count.setFixedWidth(64)
+        opts.addWidget(self.multi_count)
+        opts.addSpacing(12)
+        opts.addWidget(QLabel("左区占比："))
+        self.multi_split = QSpinBox()
+        self.multi_split.setRange(20, 80)
+        self.multi_split.setSingleStep(5)
+        self.multi_split.setValue(50)
+        self.multi_split.setSuffix(" %")
+        self.multi_split.setFixedWidth(78)
+        opts.addWidget(self.multi_split)
+        opts.addSpacing(12)
+        opts.addWidget(QLabel("场景权重："))
+        self.multi_global = QDoubleSpinBox()
+        self.multi_global.setRange(0.2, 1.5)
+        self.multi_global.setSingleStep(0.05)
+        self.multi_global.setDecimals(2)
+        self.multi_global.setValue(0.8)
+        self.multi_global.setFixedWidth(74)
+        self.multi_global.setToolTip("共享场景/动作的全局权重；左右角色区域固定 1.0。特征互串时可尝试 0.5–0.7；场景/互动不够可 0.9–1.1")
+        opts.addWidget(self.multi_global)
+        opts.addStretch(1)
+        self.btn_multi_clear = QPushButton("清空提示词")
+        self.btn_multi_clear.setObjectName("small")
+        self.btn_multi_clear.clicked.connect(self.clear_multi_editor)
+        opts.addWidget(self.btn_multi_clear)
+        lay.addLayout(opts)
+        lay.addStretch(1)
+
+        self.multi_scene.textChanged.connect(self.on_multi_changed)
+        self.multi_negative.textChanged.connect(self.on_multi_changed)
+        self.multi_left_name.textChanged.connect(self.on_multi_changed)
+        self.multi_right_name.textChanged.connect(self.on_multi_changed)
+        self.multi_left_prompt.textChanged.connect(self.on_multi_changed)
+        self.multi_right_prompt.textChanged.connect(self.on_multi_changed)
+        self.multi_split.valueChanged.connect(self.on_multi_changed)
+        self.multi_global.valueChanged.connect(self.on_multi_changed)
+        self.multi_mode.currentIndexChanged.connect(self.on_multi_mode_changed)
+        self.multi_count.valueChanged.connect(self.on_multi_count_changed)
+        scroll.setWidget(host)
+        return scroll
+
+    def _load_multi_editor(self):
+        m = _multi_config(self.projects[self.pidx])
+        self._multi_loading = True
+        try:
+            self.multi_scene.setPlainText(str(m.get("scene") or ""))
+            self.multi_negative.setPlainText(str(m.get("negative") or ""))
+            self.multi_left_name.setText(str((m.get("left") or {}).get("name") or "角色A"))
+            self.multi_right_name.setText(str((m.get("right") or {}).get("name") or "角色B"))
+            self.multi_left_prompt.setPlainText(str((m.get("left") or {}).get("prompt") or ""))
+            self.multi_right_prompt.setPlainText(str((m.get("right") or {}).get("prompt") or ""))
+            self.multi_count.setValue(int(m.get("count", 1) or 1))
+            self.multi_split.setValue(int(round(float(m.get("split", 0.5)) * 100)))
+            self.multi_global.setValue(float(m.get("global_strength", 0.8)))
+            mode = "regional" if str(m.get("mode") or "merged") == "regional" else "merged"
+            self.multi_mode.setCurrentIndex(max(0, self.multi_mode.findData(mode)))
+            self._update_multi_mode_ui()
+        finally:
+            self._multi_loading = False
+
+    def _update_multi_mode_ui(self):
+        regional = (self.multi_mode.currentData() == "regional")
+        self.multi_split.setEnabled(regional)
+        self.multi_global.setEnabled(regional)
+        self.multi_split.setToolTip("仅“左右分区（实验）”模式有效" if not regional else "左角色区域宽度百分比；默认 50%")
+        self.multi_global.setToolTip(
+            "仅“左右分区（实验）”模式有效" if not regional
+            else "共享场景/动作的全局权重；左右角色区域固定 1.0。特征互串时可尝试 0.5–0.7；场景/互动不够可 0.9–1.1")
+
+    def _collect_multi_editor(self):
+        m = _multi_config(self.projects[self.pidx])
+        m["scene"] = self.multi_scene.toPlainText().strip()
+        m["negative"] = self.multi_negative.toPlainText().strip()
+        left = m.get("left") or {}
+        right = m.get("right") or {}
+        left["name"] = self.multi_left_name.text().strip() or "角色A"
+        right["name"] = self.multi_right_name.text().strip() or "角色B"
+        left["prompt"] = self.multi_left_prompt.toPlainText().strip()
+        right["prompt"] = self.multi_right_prompt.toPlainText().strip()
+        m["left"] = left
+        m["right"] = right
+        m["count"] = int(self.multi_count.value())
+        m["split"] = round(int(self.multi_split.value()) / 100.0, 2)
+        m["global_strength"] = round(float(self.multi_global.value()), 2)
+        m["region_strength"] = 1.0
+        m["mode"] = "regional" if self.multi_mode.currentData() == "regional" else "merged"
+        return m
+
+    def _save_multi_to_project(self):
+        if not (0 <= self.pidx < len(self.projects)) or not _is_multi_project(self.projects[self.pidx]):
+            return
+        self.projects[self.pidx]["multi"] = self._collect_multi_editor()
+
+    def on_multi_changed(self, *args):
+        if getattr(self, "_multi_loading", False) or self._loading:
+            return
+        self._save_multi_to_project()
+        if not getattr(self, "queue_running", False):
+            self._update_queue_summary()
+
+    def on_multi_count_changed(self, *args):
+        if getattr(self, "_multi_loading", False) or self._loading:
+            return
+        self._save_multi_to_project()
+        if not getattr(self, "queue_running", False):
+            self.refresh_queue_list()
+
+    def on_multi_mode_changed(self, *args):
+        if getattr(self, "_multi_loading", False) or self._loading:
+            return
+        self._update_multi_mode_ui()
+        self._save_multi_to_project()
+        if not getattr(self, "queue_running", False):
+            self._update_queue_summary()
+
+    def clear_multi_editor(self):
+        if not (0 <= self.pidx < len(self.projects)) or not _is_multi_project(self.projects[self.pidx]):
+            return
+        ret = QMessageBox.question(self, "清空双人内容", "确定清空当前双人项目的场景/角色提示词？（项目与 LoRA 保留）")
+        if ret != QMessageBox.Yes:
+            return
+        m = _multi_config(self.projects[self.pidx])
+        m["scene"] = "2girls, yuri, "
+        m["left"]["prompt"] = ""
+        m["right"]["prompt"] = ""
+        m["negative"] = MULTI_DEFAULT_NEGATIVE
+        m["count"] = 1
+        self._load_multi_editor()
+        self.save_config()
+        if not getattr(self, "queue_running", False):
+            self.refresh_queue_list()
+        self.append_log("已清空当前双人项目提示词")
+
     # ---------------- 人物与卡片 ----------------
     def refresh_combo(self):
         self._loading = True
         self.combo.clear()
         for i, pr in enumerate(self.projects, 1):
-            self.combo.addItem("[%02d] %s" % (i, pr["name"]))
+            label = "[%02d] %s" % (i, pr["name"])
+            if _is_multi_project(pr):
+                label += "（双人）"
+            self.combo.addItem(label)
         idx = max(0, min(self.pidx, self.combo.count() - 1))
         self.combo.setCurrentIndex(idx)
         self.pidx = idx
@@ -1829,13 +2106,16 @@ class MainWindow(QMainWindow):
         self.save_ui()
         self.pidx = idx
         self.cfg["project"] = idx
-        self.chars = self.projects[idx]["characters"]
+        self.chars = self.projects[idx].get("characters", [])
         self._load_project_lora(int(self.model_combo.currentIndex()))
         self.load_char()
         self.update_lora_label()
         self.save_config()
         self.refresh_queue_list()
-        if self.roles_panel.isVisible():
+        if _is_multi_project(self.projects[idx]):
+            if self.roles_panel.isVisible():
+                self.hide_roles_panel()
+        elif self.roles_panel.isVisible():
             self.roles_panel.set_project(idx)
 
     def load_char(self, idx=None):
@@ -1843,6 +2123,21 @@ class MainWindow(QMainWindow):
             c.setParent(None)
             c.deleteLater()
         self.cards = []
+        if 0 <= self.pidx < len(self.projects) and _is_multi_project(self.projects[self.pidx]):
+            self.chars = []
+            self._load_multi_editor()
+            if hasattr(self, "editor_stack"):
+                self.editor_stack.setCurrentWidget(self.multi_scroll)
+            if hasattr(self, "btn_add_prompt"):
+                self.btn_add_prompt.setVisible(False)
+                self.btn_clear.setVisible(False)
+            return
+        self.chars = self.projects[self.pidx].get("characters", []) if 0 <= self.pidx < len(self.projects) else []
+        if hasattr(self, "editor_stack"):
+            self.editor_stack.setCurrentWidget(self.scroll)
+        if hasattr(self, "btn_add_prompt"):
+            self.btn_add_prompt.setVisible(True)
+            self.btn_clear.setVisible(True)
         for i, p in enumerate(self.chars):
             self.add_card_widget(i, p)
         if self.cards_layout.count() < len(self.cards) + 1:
@@ -1855,6 +2150,9 @@ class MainWindow(QMainWindow):
         self.cards.append(card)
 
     def save_ui(self):
+        if 0 <= self.pidx < len(self.projects) and _is_multi_project(self.projects[self.pidx]):
+            self._save_multi_to_project()
+            return
         self.chars = self.projects[self.pidx]["characters"]
         names = [str(self.chars[i].get("name") or "").strip() for i in range(len(self.chars))]
         self.chars[:] = [
@@ -1872,6 +2170,9 @@ class MainWindow(QMainWindow):
             self.append_log("[警告] 保存配置失败：%s" % e)
 
     def clear_current(self):
+        if 0 <= self.pidx < len(self.projects) and _is_multi_project(self.projects[self.pidx]):
+            self.clear_multi_editor()
+            return
         ret = QMessageBox.question(self, "一键清空", "确定清空当前项目里的所有人物？")
         if ret != QMessageBox.Yes:
             return
@@ -1884,6 +2185,8 @@ class MainWindow(QMainWindow):
 
     def add_prompt(self):
         # 「＋ 添加人物」：给当前项目加一个人物卡片
+        if 0 <= self.pidx < len(self.projects) and _is_multi_project(self.projects[self.pidx]):
+            return
         self.save_ui()
         self.chars.append({"name": "人物%d" % (len(self.chars) + 1),
                            "prompt": "", "negative": "", "count": 4, "enabled": True})
@@ -1939,6 +2242,8 @@ class MainWindow(QMainWindow):
         self.append_log("项目已改名：%s → %s" % (cur, name))
 
     def remove_prompt(self, index):
+        if 0 <= self.pidx < len(self.projects) and _is_multi_project(self.projects[self.pidx]):
+            return
         self.save_ui()
         if len(self.chars) <= 1:
             QMessageBox.information(self, "提示", "至少保留一个人物。")
@@ -1976,6 +2281,46 @@ class MainWindow(QMainWindow):
         self.refresh_queue_list()
         self._refresh_roles_panel()
 
+    def add_multi_project(self):
+        # 「＋双人」：新建双人项目（左右分区、共享场景/LoRA），可直接加入队列
+        if self.queue_running or (self.worker and self.worker.isRunning()):
+            QMessageBox.information(self, "提示", "生成/队列运行中不能新增项目；可以先切换查看或编辑其他项目。")
+            return
+        name, ok = QInputDialog.getText(self, "新建双人项目", "项目名（也会作为文件名前缀）：")
+        if not ok or not name.strip():
+            return
+        name = name.strip()
+        if any(p["name"] == name for p in self.projects):
+            QMessageBox.information(self, "提示", "已经有同名项目了，换个名字。")
+            return
+        self._store_current_project_lora()
+        self.save_ui()
+        proj = {"name": name, "kind": "multi", "characters": []}
+        proj["multi"] = {
+            "scene": "2girls, yuri, ",
+            "negative": MULTI_DEFAULT_NEGATIVE,
+            "left": {"name": "角色A", "prompt": ""},
+            "right": {"name": "角色B", "prompt": ""},
+            "count": 1,
+            "split": 0.5,
+            "global_strength": 0.8,
+            "region_strength": 1.0,
+            "mode": "merged",
+        }
+        self.projects.append(proj)
+        self.pidx = len(self.projects) - 1
+        self.cfg["project"] = self.pidx
+        self.chars = []
+        self._load_project_lora(int(self.model_combo.currentIndex()))
+        self.refresh_combo()
+        self.load_char()
+        self.update_lora_label()
+        self.save_config()
+        self.refresh_queue_list()
+        if self.roles_panel.isVisible():
+            self.hide_roles_panel()
+        self.append_log("已新建双人项目：%s（默认合并提示词；可加入项目队列；分区为实验项）" % name)
+
     def remove_char(self):
         if self.queue_running or (self.worker and self.worker.isRunning()):
             QMessageBox.information(self, "提示", "生成/队列运行中不能删除项目；可以先切换查看或编辑其他项目。")
@@ -2002,13 +2347,16 @@ class MainWindow(QMainWindow):
         self.save_config()
         self.refresh_queue_list()
         if self.roles_panel.isVisible():
-            sel = self.roles_panel.project_index
-            if sel == removed_idx:
-                self.roles_panel.set_project(self.pidx)
-            elif sel > removed_idx:
-                self.roles_panel.set_project(sel - 1)
+            if _is_multi_project(self.projects[self.pidx]):
+                self.hide_roles_panel()
             else:
-                self.roles_panel.refresh()
+                sel = self.roles_panel.project_index
+                if sel == removed_idx:
+                    self.roles_panel.set_project(self.pidx)
+                elif sel > removed_idx:
+                    self.roles_panel.set_project(sel - 1)
+                else:
+                    self.roles_panel.refresh()
 
     def clear_project_progress(self, prof_name, proj_name):
         try:
@@ -2128,11 +2476,17 @@ class MainWindow(QMainWindow):
         self.combo.blockSignals(True)
         self.combo.setCurrentIndex(project_index)
         self.combo.blockSignals(False)
-        self.chars = self.projects[project_index]["characters"]
+        self.chars = self.projects[project_index].get("characters", [])
         self._load_project_lora(int(self.model_combo.currentIndex()))
         self.load_char()
         self.update_lora_label()
         self.save_config()
+        if _is_multi_project(self.projects[project_index]):
+            if self.roles_panel.isVisible():
+                self.hide_roles_panel()
+            self.append_log("已跳转到双人项目 [%02d] %s" % (
+                project_index + 1, self.projects[project_index]["name"]))
+            return True
         if 0 <= char_index < len(self.cards):
             card = self.cards[char_index]
             QTimer.singleShot(100, lambda c=card: self.scroll.ensureWidgetVisible(c, 60, 60))
@@ -2157,6 +2511,11 @@ class MainWindow(QMainWindow):
         except Exception:
             return
         if not (0 <= project_index < len(self.projects)):
+            return
+        if _is_multi_project(self.projects[project_index]):
+            # 双人项目没有角色级开关；不显示角色栏
+            if self.roles_panel.isVisible():
+                self.hide_roles_panel()
             return
         try:
             self.save_ui()
@@ -2184,6 +2543,10 @@ class MainWindow(QMainWindow):
     def _refresh_roles_panel(self):
         try:
             if getattr(self, "roles_panel", None) is not None and self.roles_panel.isVisible():
+                pi = getattr(self.roles_panel, "project_index", -1)
+                if 0 <= pi < len(self.projects) and _is_multi_project(self.projects[pi]):
+                    self.hide_roles_panel()
+                    return
                 self.roles_panel.refresh()
         except Exception:
             pass
@@ -2268,6 +2631,8 @@ class MainWindow(QMainWindow):
 
     def _project_job_count(self, proj):
         try:
+            if _is_multi_project(proj):
+                return _multi_job_count(proj)
             return sum(max(1, int(c.get("count", 1)))
                        for c in proj.get("characters", [])
                        if _char_enabled(c) and (c.get("prompt") or "").strip())
@@ -2322,11 +2687,14 @@ class MainWindow(QMainWindow):
             except ValueError:
                 continue
             proj = self.projects[idx]
-            active = sum(1 for c in proj.get("characters", [])
-                         if _char_enabled(c) and (c.get("prompt") or "").strip())
             jobs = self._project_job_count(proj)
             lora = self._queue_lora_text(name)
-            text = "[%02d] %s  ·  %d人/%d张  ·  LoRA: %s" % (idx + 1, name, active, jobs, lora)
+            if _is_multi_project(proj):
+                text = "[%02d] %s  ·  双人/%d张  ·  LoRA: %s" % (idx + 1, name, jobs, lora)
+            else:
+                active = sum(1 for c in proj.get("characters", [])
+                             if _char_enabled(c) and (c.get("prompt") or "").strip())
+                text = "[%02d] %s  ·  %d人/%d张  ·  LoRA: %s" % (idx + 1, name, active, jobs, lora)
             it = QListWidgetItem(text)
             it.setData(Qt.UserRole, name)
             it.setFlags(it.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled)
@@ -2422,6 +2790,7 @@ class MainWindow(QMainWindow):
         self.queue_list.setEnabled(False)
         self.btn_start.setEnabled(False)
         self.btn_add_project.setEnabled(False)
+        self.btn_add_multi.setEnabled(False)
         self.btn_del_project.setEnabled(False)
         self.append_log("—— 项目队列开始：%d 个项目%s ——" % (
             len(valid), ("；跳过空项目：" + "、".join(skipped)) if skipped else ""))
@@ -2458,7 +2827,10 @@ class MainWindow(QMainWindow):
             return
         pname = self.projects[idx]["name"]
         if self.roles_panel.isVisible():
-            self.roles_panel.set_project(idx)
+            if _is_multi_project(self.projects[idx]):
+                self.hide_roles_panel()
+            else:
+                self.roles_panel.set_project(idx)
         self.lbl_queue_status.setText("队列运行中 %d/%d" % (self._queue_pos, len(self._queue_indices)))
         self._queue_current_total = self._project_job_count(self.projects[idx])
         self._queue_current_done = 0
@@ -2490,6 +2862,7 @@ class MainWindow(QMainWindow):
         self.btn_queue_clear.setEnabled(True)
         self.queue_list.setEnabled(True)
         self.btn_add_project.setEnabled(True)
+        self.btn_add_multi.setEnabled(True)
         self.btn_del_project.setEnabled(True)
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
@@ -2554,21 +2927,50 @@ class MainWindow(QMainWindow):
         self._run_project = pname
         self._force_clear = None
         jobs = []
-        for i, ch in enumerate(proj["characters"], 1):
-            if not _char_enabled(ch):
-                continue
-            if not ch["prompt"].strip():
-                continue
-            cnt = max(1, int(ch["count"]))
-            neg = ch["negative"].strip() or cfg["negative"]
+        is_multi = _is_multi_project(proj)
+        if is_multi:
+            m = _multi_config(proj)
+            left = m.get("left") or {}
+            right = m.get("right") or {}
+            lp = str(left.get("prompt") or "").strip()
+            rp = str(right.get("prompt") or "").strip()
+            if not lp or not rp:
+                QMessageBox.warning(
+                    self, "双人项目",
+                    "双人项目需要同时填写“左角色”和“右角色”的正面提示词；共享场景可以只写 2girls, yuri, 互动。")
+                return False
+            cnt = max(1, min(99, int(m.get("count", 1) or 1)))
+            neg = str(m.get("negative") or "").strip() or str(cfg.get("negative") or "")
+            lname = str(left.get("name") or "角色A").strip() or "角色A"
+            rname = str(right.get("name") or "角色B").strip() or "角色B"
+            charname = "%s×%s" % (lname, rname)
+            scene = str(m.get("scene") or "").strip()
+            full_prompt = ", ".join(p for p in (scene, lp, rp) if p)
             for k in range(1, cnt + 1):
                 jobs.append({
-                    "key": "%s|%s|%d|%d" % (prof.get("name", ""), pname, i, k),
-                    "char": pname, "pi": i, "k": k, "count": cnt,
-                    "charname": ch.get("name") or ("人物%d" % i),
-                    "prompt": ch["prompt"].strip(), "negative": neg,
-                    "prefix": "%s_%02d" % (auto_gen.safe_name(pname), i),
+                    "key": "%s|%s|multi|%d" % (prof.get("name", ""), pname, k),
+                    "char": pname, "pi": 0, "k": k, "count": cnt,
+                    "charname": charname,
+                    "prompt": full_prompt, "negative": neg,
+                    "prefix": "%s_multi" % auto_gen.safe_name(pname),
+                    "multi": copy.deepcopy(m),
                 })
+        else:
+            for i, ch in enumerate(proj["characters"], 1):
+                if not _char_enabled(ch):
+                    continue
+                if not ch["prompt"].strip():
+                    continue
+                cnt = max(1, int(ch["count"]))
+                neg = ch["negative"].strip() or cfg["negative"]
+                for k in range(1, cnt + 1):
+                    jobs.append({
+                        "key": "%s|%s|%d|%d" % (prof.get("name", ""), pname, i, k),
+                        "char": pname, "pi": i, "k": k, "count": cnt,
+                        "charname": ch.get("name") or ("人物%d" % i),
+                        "prompt": ch["prompt"].strip(), "negative": neg,
+                        "prefix": "%s_%02d" % (auto_gen.safe_name(pname), i),
+                    })
 
         if not jobs:
             QMessageBox.warning(self, "提示", "没有可生成的内容：请至少填一条正面提示词。")
@@ -2622,14 +3024,24 @@ class MainWindow(QMainWindow):
         self.btn_force_stop.setEnabled(True)
         self.btn_queue_start.setEnabled(False)
         self.btn_add_project.setEnabled(False)
+        self.btn_add_multi.setEnabled(False)
         self.btn_del_project.setEnabled(False)
         self.progress.setRange(0, len(jobs))
         self.progress.setValue(0)
         self.lbl_status.setText("生成中 0/%d" % len(jobs))
         self.append_log("—— 开始：%d 张任务 ——" % len(jobs))
         self.append_log("模型：%s" % prof.get("name", ""))
-        self.append_log("项目：%s" % pname)
+        self.append_log("项目：%s%s" % (pname, "（双人）" if is_multi else ""))
         self.append_log("出图目录：%s" % target_out)
+        if is_multi:
+            mlog = _multi_config(proj)
+            mode_txt = "左右分区（实验）" if str(mlog.get("mode") or "merged") == "regional" else "合并提示词"
+            self.append_log("双人：左 %s / 右 %s；布局 %s；左区 %d%%；场景权重 %.2f；共享 LoRA" % (
+                (mlog.get("left") or {}).get("name") or "角色A",
+                (mlog.get("right") or {}).get("name") or "角色B",
+                mode_txt,
+                int(round(float(mlog.get("split", 0.5)) * 100)),
+                float(mlog.get("global_strength", 0.8))))
         if loras_sel:
             self.append_log("LoRA：%s" % "、".join("%s ×%.2f" % (l["name"], l["strength"]) for l in loras_sel))
 

@@ -144,6 +144,102 @@ def build_graph(cfg, prompt, negative, seed, prefix):
     return graph
 
 
+def build_multi_graph(cfg, multi, seed, prefix):
+    """Two-person project graph.
+
+    mode=merged (default): scene + left + right prompts are merged into one global
+    prompt. SFW A/B tests showed this keeps the full two-person composition far
+    better than native per-region conditioning.
+    mode=regional: experimental native area conditioning (ConditioningSetAreaPercentage);
+    kept for testing, not recommended as the default (can crop into close-ups).
+    """
+    m = multi or {}
+    left = m.get("left") or {}
+    right = m.get("right") or {}
+    scene = str(m.get("scene") or "").strip()
+    lprompt = str(left.get("prompt") or "").strip()
+    rprompt = str(right.get("prompt") or "").strip()
+    negative = str(m.get("negative") or cfg.get("negative") or "").strip()
+    merged_prompt = ", ".join(p for p in (scene, lprompt, rprompt) if p)
+    if str(m.get("mode") or "merged").strip().lower() != "regional":
+        return build_graph(cfg, merged_prompt, negative, seed, prefix)
+    split = float(m.get("split", 0.5) or 0.5)
+    split = max(0.2, min(0.8, split))
+    g_strength = float(m.get("global_strength", 0.8) if m.get("global_strength") is not None else 0.8)
+    r_strength = float(m.get("region_strength", 1.0) if m.get("region_strength") is not None else 1.0)
+    graph = {
+        "1": {"class_type": "CheckpointLoaderSimple",
+              "inputs": {"ckpt_name": cfg["checkpoint"]}},
+        "2": {"class_type": "CLIPTextEncode",
+              "inputs": {"text": scene, "clip": ["1", 1]}},
+        "3": {"class_type": "CLIPTextEncode",
+              "inputs": {"text": negative, "clip": ["1", 1]}},
+        "4": {"class_type": "CLIPTextEncode",
+              "inputs": {"text": str(left.get("prompt") or "").strip(), "clip": ["1", 1]}},
+        "5": {"class_type": "CLIPTextEncode",
+              "inputs": {"text": str(right.get("prompt") or "").strip(), "clip": ["1", 1]}},
+        "6": {"class_type": "EmptyLatentImage",
+              "inputs": {"width": cfg["width"], "height": cfg["height"], "batch_size": 1}},
+        "7": {"class_type": "KSampler",
+              "inputs": {"model": ["1", 0], "positive": ["24", 0], "negative": ["3", 0],
+                         "latent_image": ["6", 0], "seed": seed, "steps": cfg["steps"],
+                         "cfg": cfg["cfg"], "sampler_name": cfg["sampler_name"],
+                         "scheduler": cfg["scheduler"], "denoise": 1.0}},
+        "8": {"class_type": "VAEDecode",
+              "inputs": {"samples": ["7", 0], "vae": ["1", 2]}},
+        "9": {"class_type": "SaveImage",
+              "inputs": {"images": ["8", 0], "filename_prefix": prefix}},
+        # Global scene: full canvas with tunable strength.
+        "20": {"class_type": "ConditioningSetAreaPercentage",
+               "inputs": {"conditioning": ["2", 0], "width": 1.0, "height": 1.0,
+                          "x": 0.0, "y": 0.0, "strength": g_strength}},
+        # Left character: [0, split) horizontally.
+        "21": {"class_type": "ConditioningSetAreaPercentage",
+               "inputs": {"conditioning": ["4", 0], "width": split, "height": 1.0,
+                          "x": 0.0, "y": 0.0, "strength": r_strength}},
+        # Right character: [split, 1).
+        "22": {"class_type": "ConditioningSetAreaPercentage",
+               "inputs": {"conditioning": ["5", 0], "width": round(1.0 - split, 4),
+                          "height": 1.0, "x": split, "y": 0.0, "strength": r_strength}},
+        "23": {"class_type": "ConditioningCombine",
+               "inputs": {"conditioning_1": ["20", 0], "conditioning_2": ["21", 0]}},
+        "24": {"class_type": "ConditioningCombine",
+               "inputs": {"conditioning_1": ["23", 0], "conditioning_2": ["22", 0]}},
+    }
+
+    # Shared LoRA chain: Checkpoint -> LoraLoader* -> CLIP encoders + KSampler.
+    model_ref = ["1", 0]
+    clip_ref = ["1", 1]
+    has_loras = False
+    for i, l in enumerate(cfg.get("loras") or []):
+        name = str(l.get("name") or "").strip()
+        if not name:
+            continue
+        has_loras = True
+        try:
+            strength = float(l.get("strength", 0.8))
+        except (TypeError, ValueError):
+            strength = 0.8
+        nid = str(30 + i)
+        graph[nid] = {
+            "class_type": "LoraLoader",
+            "inputs": {
+                "model": [model_ref[0], model_ref[1]],
+                "clip": [clip_ref[0], clip_ref[1]],
+                "lora_name": name,
+                "strength_model": strength,
+                "strength_clip": strength,
+            },
+        }
+        model_ref = [nid, 0]
+        clip_ref = [nid, 1]
+    if has_loras:
+        for nid in ("2", "3", "4", "5"):
+            graph[nid]["inputs"]["clip"] = [clip_ref[0], clip_ref[1]]
+        graph["7"]["inputs"]["model"] = [model_ref[0], model_ref[1]]
+    return graph
+
+
 def wait_done(server, prompt_id, timeout=1800):
     start = time.time()
     while time.time() - start < timeout:

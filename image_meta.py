@@ -305,6 +305,14 @@ def build_run_meta(cfg, job, seed, prompt_id, image_path, profile_name=None):
         "k": job.get("k"),
         "count": job.get("count"),
     }
+    multi = job.get("multi") if isinstance(job.get("multi"), dict) else None
+    if multi:
+        participants = []
+        for side in ("left", "right"):
+            sd = multi.get(side) if isinstance(multi.get(side), dict) else {}
+            participants.append(str(sd.get("name") or ""))
+        character["participants"] = participants
+        character["mode"] = "multi"
     if not profile_name:
         try:
             profs = cfg.get("profiles") or []
@@ -342,6 +350,7 @@ def build_run_meta(cfg, job, seed, prompt_id, image_path, profile_name=None):
         "params": params,
         "comfy_prompt_id": str(prompt_id or ""),
         "source": "createpicture",
+        "multi": multi or None,
     }
 
 
