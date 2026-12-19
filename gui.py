@@ -1524,7 +1524,7 @@ class ProjectQueuePanel(QWidget):
         self.lbl_queue_status.setStyleSheet("color: #666;")
         head.addWidget(self.lbl_queue_status, 1)
         lay.addLayout(head)
-        hint = QLabel("勾选=项目参与队列；按住条目上下拖动排序；点项目行可在右侧改“张数/跑不跑”（单人=角色，双人=人物组）。日志在主窗口。")
+        hint = QLabel("勾选=项目参与队列；按住条目上下拖动排序；点项目行可在右侧改“张数/跑不跑”（单人=角色，双人=人物组）。“结束后进行”=当前生成结束后自动开队列。日志在主窗口。")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
@@ -1544,6 +1544,13 @@ class ProjectQueuePanel(QWidget):
         self.btn_queue_clear.clicked.connect(win.queue_select_none)
         qhead.addWidget(self.btn_queue_clear)
         qhead.addStretch(1)
+        self.btn_queue_after = QPushButton("结束后进行")
+        self.btn_queue_after.setToolTip(
+            "当前生成结束后，自动开始跑已勾选的项目队列。\n"
+            "正在生成时点击 = 安排（再点一次取消）；当前没在生成时点击 = 立即开始队列；\n"
+            "按队列当前的勾选和顺序执行。")
+        self.btn_queue_after.clicked.connect(win.start_queue_after_current)
+        qhead.addWidget(self.btn_queue_after)
         self.btn_queue_start = QPushButton("开始队列")
         self.btn_queue_start.setObjectName("primary")
         self.btn_queue_start.clicked.connect(win.start_queue)
@@ -1594,6 +1601,7 @@ class MainWindow(QMainWindow):
         self.stop_event = threading.Event()
         self._loading = False
         self.queue_running = False
+        self._queue_after_current = False
         self._queue_indices = []
         self._queue_pos = 0
         self._queue_loading = False
@@ -1841,6 +1849,8 @@ class MainWindow(QMainWindow):
         self.btn_queue_clear = self.queue_panel.btn_queue_clear
         self.btn_queue_start = self.queue_panel.btn_queue_start
         self.btn_queue_stop = self.queue_panel.btn_queue_stop
+        self.btn_queue_after = self.queue_panel.btn_queue_after
+        self._update_queue_after_button()
         self.queue_list.itemClicked.connect(self._on_queue_item_clicked)
         self.queue_list.projectDeleteRequested.connect(self._on_queue_delete_project)
         self.refresh_queue_list()
@@ -3256,16 +3266,13 @@ class MainWindow(QMainWindow):
         self.queue_list.blockSignals(False)
         self._update_queue_summary()
 
-    def start_queue(self):
-        if self.queue_running:
-            return
-        if self.worker and self.worker.isRunning():
-            QMessageBox.information(self, "提示", "当前正在生成，先停止再开队列。")
-            return
+    def _queue_plan(self, show_messages=True):
+        """Validate current queue selection; returns (valid_indices, skipped_names) or None."""
         indices = self._selected_queue_projects()
         if not indices:
-            QMessageBox.information(self, "项目队列", "请先勾选至少一个项目。")
-            return
+            if show_messages:
+                QMessageBox.information(self, "项目队列", "请先勾选至少一个项目。")
+            return None
         valid = []
         skipped = []
         for idx in indices:
@@ -3275,8 +3282,74 @@ class MainWindow(QMainWindow):
             else:
                 skipped.append(proj.get("name") or "?")
         if not valid:
-            QMessageBox.information(self, "项目队列", "选中的项目里没有可生成的提示词。")
+            if show_messages:
+                QMessageBox.information(self, "项目队列", "选中的项目里没有可生成的提示词。")
+            return None
+        return valid, skipped
+
+    def _update_queue_after_button(self):
+        try:
+            pending = bool(getattr(self, "_queue_after_current", False))
+            if pending:
+                self.btn_queue_after.setText("已安排·点击取消")
+                self.btn_queue_after.setToolTip("已安排：当前生成结束后自动开始项目队列；点击取消")
+            else:
+                self.btn_queue_after.setText("结束后进行")
+                self.btn_queue_after.setToolTip(
+                    "当前生成结束后，自动开始跑已勾选的项目队列。\n"
+                    "正在生成时点击 = 安排（再点一次取消）；当前没在生成时点击 = 立即开始队列；\n"
+                    "按队列当前的勾选和顺序执行。")
+        except Exception:
+            pass
+
+    def _cancel_queue_after(self, why=""):
+        if not getattr(self, "_queue_after_current", False):
             return
+        self._queue_after_current = False
+        self._update_queue_after_button()
+        if why:
+            self.append_log("[结束后进行] 已取消：%s" % why)
+
+    def start_queue_after_current(self):
+        """Arm the queue to auto-start after the current generation; start now if idle."""
+        if getattr(self, "queue_running", False):
+            return
+        if getattr(self, "_queue_after_current", False):
+            self._cancel_queue_after("用户取消")
+            return
+        plan = self._queue_plan(show_messages=True)
+        if plan is None:
+            return
+        valid, skipped = plan
+        if self.worker and self.worker.isRunning():
+            self._queue_after_current = True
+            self._update_queue_after_button()
+            self.append_log("—— 已安排：当前生成结束后自动开始项目队列（%d 个项目%s）；再点“已安排·点击取消”可取消 ——" % (
+                len(valid), ("；将跳过空项目：" + "、".join(skipped)) if skipped else ""))
+            return
+        # Nothing running: "after current" is already now.
+        self.start_queue()
+
+    def _start_queue_after_current_now(self):
+        """Auto-start path: wait for the previous worker thread to fully exit, then start queue."""
+        if getattr(self, "queue_running", False):
+            return
+        if self.worker and self.worker.isRunning():
+            QTimer.singleShot(100, self._start_queue_after_current_now)
+            return
+        self.start_queue(after_current=True)
+
+    def start_queue(self, after_current=False):
+        if self.queue_running:
+            return
+        if not after_current and self.worker and self.worker.isRunning():
+            QMessageBox.information(self, "提示", "当前正在生成，先停止再开队列。")
+            return
+        plan = self._queue_plan(show_messages=True)
+        if plan is None:
+            return
+        valid, skipped = plan
+        self._cancel_queue_after("")
         self._queue_indices = valid
         self._queue_pos = 0
         self._queue_base_done = 0
@@ -3287,6 +3360,7 @@ class MainWindow(QMainWindow):
         self.queue_running = True
         self._queue_abort = False
         self.btn_queue_start.setEnabled(False)
+        self.btn_queue_after.setEnabled(False)
         self.btn_queue_stop.setEnabled(True)
         self.btn_queue_all.setEnabled(False)
         self.btn_queue_clear.setEnabled(False)
@@ -3360,10 +3434,13 @@ class MainWindow(QMainWindow):
         self._queue_current_total = 0
         self._queue_current_done = 0
         self.btn_queue_start.setEnabled(True)
+        self.btn_queue_after.setEnabled(True)
         self.btn_queue_stop.setEnabled(False)
         self.btn_queue_all.setEnabled(True)
         self.btn_queue_clear.setEnabled(True)
         self.queue_list.setEnabled(True)
+        self._cancel_queue_after("")
+        self._update_queue_after_button()
         self.btn_add_project.setEnabled(True)
         self.btn_add_multi.setEnabled(True)
         self.btn_del_project.setEnabled(True)
@@ -3537,6 +3614,7 @@ class MainWindow(QMainWindow):
         self.btn_stop.setEnabled(True)
         self.btn_force_stop.setEnabled(True)
         self.btn_queue_start.setEnabled(False)
+        self.btn_queue_after.setEnabled(not bool(getattr(self, "queue_running", False)))
         self.btn_add_project.setEnabled(False)
         self.btn_add_multi.setEnabled(False)
         self.btn_del_project.setEnabled(False)
@@ -3617,9 +3695,18 @@ class MainWindow(QMainWindow):
         else:
             self.btn_start.setEnabled(True)
             self.btn_queue_start.setEnabled(True)
+            self.btn_queue_after.setEnabled(True)
             self.btn_add_project.setEnabled(True)
             self.btn_add_multi.setEnabled(True)
             self.btn_del_project.setEnabled(True)
+            if getattr(self, "_queue_after_current", False):
+                if completed and not force_clear:
+                    self._queue_after_current = False
+                    self._update_queue_after_button()
+                    self.append_log("—— 当前生成结束，按“结束后进行”开始项目队列 ——")
+                    QTimer.singleShot(80, self._start_queue_after_current_now)
+                else:
+                    self._cancel_queue_after("当前生成未正常完成")
 
     def _abort_comfy(self, server):
         try:
@@ -3632,6 +3719,12 @@ class MainWindow(QMainWindow):
             pass
 
     def stop_run(self):
+        if not getattr(self, "queue_running", False):
+            self._cancel_queue_after("用户停止当前生成")
+            try:
+                self.btn_queue_after.setEnabled(False)
+            except Exception:
+                pass
         if getattr(self, "queue_running", False):
             self.queue_running = False
             self._queue_abort = True
@@ -3655,6 +3748,12 @@ class MainWindow(QMainWindow):
             return
         if not (worker and worker.isRunning()):
             return
+        if not getattr(self, "queue_running", False):
+            self._cancel_queue_after("用户彻底停止当前生成")
+            try:
+                self.btn_queue_after.setEnabled(False)
+            except Exception:
+                pass
         if getattr(self, "queue_running", False):
             self.queue_running = False
             self._queue_abort = True

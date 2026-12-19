@@ -15,7 +15,7 @@ from PySide6.QtCore import Qt, QUrl, Signal, QTimer, QFile
 from PySide6.QtGui import QDesktopServices, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
-    QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox,
+    QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox,
     QPlainTextEdit, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem,
     QTabWidget, QVBoxLayout, QWidget,
 )
@@ -489,6 +489,7 @@ class ImageLookupDialog(QDialog):
         return tab
 
     def _build_search_tab(self):
+        self._resolution_filter = None
         tab = QWidget()
         lay = QVBoxLayout(tab)
 
@@ -538,6 +539,15 @@ class ImageLookupDialog(QDialog):
         self.cmb_model.setEditable(True)
         self.cmb_model.setMinimumWidth(180)
         r3.addWidget(self.cmb_model)
+        r3.addSpacing(12)
+        r3.addWidget(QLabel("分辨率："))
+        self.btn_resolution = QPushButton("任意")
+        self.btn_resolution.setMinimumWidth(96)
+        self.btn_resolution.setToolTip(
+            "按图片实际分辨率筛选（超分版按超分后的尺寸）；\n"
+            "点击弹出索引里出现过的分辨率列表；选“任意分辨率”清除。")
+        self.btn_resolution.clicked.connect(self._show_resolution_menu)
+        r3.addWidget(self.btn_resolution)
         r3.addStretch(1)
         lay.addLayout(r3)
 
@@ -691,6 +701,67 @@ class ImageLookupDialog(QDialog):
                 combo.addItem(str(v))
             combo.setCurrentIndex(0)
             combo.blockSignals(False)
+        # Resolution filter: keep selection only if it still exists in the index.
+        if getattr(self, "_resolution_filter", None):
+            known = {(int(r.get("width")), int(r.get("height")))
+                     for r in vals.get("resolutions", []) if r.get("width") and r.get("height")}
+            if tuple(self._resolution_filter) not in known:
+                self._resolution_filter = None
+        self._update_resolution_button()
+
+    def _resolution_label(self):
+        f = getattr(self, "_resolution_filter", None)
+        if f:
+            try:
+                return "%d×%d" % (int(f[0]), int(f[1]))
+            except Exception:
+                pass
+        return "任意"
+
+    def _update_resolution_button(self):
+        try:
+            self.btn_resolution.setText(self._resolution_label())
+            f = getattr(self, "_resolution_filter", None)
+            if f:
+                self.btn_resolution.setToolTip(
+                    "当前按分辨率 %d×%d 筛选（超分版按超分后尺寸）；点击可改或选“任意分辨率”" % (int(f[0]), int(f[1])))
+            else:
+                self.btn_resolution.setToolTip(
+                    "按图片实际分辨率筛选（超分版按超分后的尺寸）；\n"
+                    "点击弹出索引里出现过的分辨率列表；选“任意分辨率”清除。")
+        except Exception:
+            pass
+
+    def _set_resolution_filter(self, value, run=True):
+        self._resolution_filter = value
+        self._update_resolution_button()
+        if run:
+            self.run_search()
+
+    def _show_resolution_menu(self):
+        menu = QMenu(self)
+        act_any = menu.addAction("任意分辨率")
+        act_any.setData(None)
+        act_any.setCheckable(True)
+        act_any.setChecked(getattr(self, "_resolution_filter", None) is None)
+        try:
+            items = image_library.distinct_resolutions(self.db_path)
+        except Exception:
+            items = []
+        if items:
+            menu.addSeparator()
+        for it in items:
+            try:
+                w, h, n = int(it["width"]), int(it["height"]), int(it.get("count", 0))
+            except Exception:
+                continue
+            act = menu.addAction("%d×%d（%d 张）" % (w, h, n))
+            act.setData((w, h))
+            act.setCheckable(True)
+            act.setChecked(tuple(getattr(self, "_resolution_filter", None) or ()) == (w, h))
+        chosen = menu.exec(self.btn_resolution.mapToGlobal(self.btn_resolution.rect().bottomLeft()))
+        if chosen is not None:
+            self._set_resolution_filter(chosen.data())
 
     def refresh_filters(self):
         """Refresh project/character/model options from the latest config + index, keeping selection."""
@@ -727,6 +798,8 @@ class ImageLookupDialog(QDialog):
 
     def _has_search_criteria(self):
         if self.ed_prompt.text().strip() or self.ed_lora.text().strip() or self.ed_seed.text().strip():
+            return True
+        if getattr(self, "_resolution_filter", None):
             return True
         return bool(self._combo_value(self.cmb_project) or self._combo_value(self.cmb_char)
                     or self._combo_value(self.cmb_model))
@@ -842,6 +915,7 @@ class ImageLookupDialog(QDialog):
         has_criteria = self._has_search_criteria()
         sort_key = self.cmb_sort.currentData() if hasattr(self, "cmb_sort") else "mtime_desc"
         try:
+            res = getattr(self, "_resolution_filter", None)
             results = image_library.search_images(
                 db_path=self.db_path,
                 prompt=self.ed_prompt.text(),
@@ -852,6 +926,8 @@ class ImageLookupDialog(QDialog):
                 project=self._combo_value(self.cmb_project),
                 character=self._combo_value(self.cmb_char),
                 model=self._combo_value(self.cmb_model),
+                width=(res[0] if res else None),
+                height=(res[1] if res else None),
                 limit=0,
                 sort=sort_key or "mtime_desc",
             )
@@ -908,6 +984,8 @@ class ImageLookupDialog(QDialog):
         self.chk_exact_lora.setChecked(False)
         for combo in (self.cmb_project, self.cmb_char, self.cmb_model):
             combo.setCurrentIndex(0)
+        self._resolution_filter = None
+        self._update_resolution_button()
         self.run_search()
 
     # ---------------- single image ----------------
