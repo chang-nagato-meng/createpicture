@@ -1,5 +1,17 @@
 # 更新记录
 
+## 超分页与图库联动：分辨率筛选 / 全图库 / 打开文件夹（2026-12-19 晚上）
+
+- 用户需求：超分页加图库那种分辨率筛选；加“打开文件夹”“全图库”按钮；点全图库自动索引全图库符合要求的图进行超分；要能取到已超分图做重复超分（例如 3440×1440 → 6880×2880）。
+- 实现（`postprocess.py`）：
+  - `PostProcessWindow`：状态行加 `分辨率：` 按钮（`_resolution_items`：库模式用 `image_library.distinct_resolutions`，文件夹模式用 `QImageReader` 统计当前文件夹）；文件夹行加 `打开文件夹`（`open_folder()`）与 `全图库`。
+  - `load_from_library()`：先 `refresh_index` 增量刷新，再 `search_images(width,height,limit=0,prefer_upscaled=True)` 取全部匹配图（含已超分图），填表并全选；`_set_rows()` 统一建表；`_populate_folder_rows()` 在文件夹模式按分辨率重建列表；分辨率变化时按来源重跑。
+  - `start_upscale()`：全图库模式且输出目录留空 → `per_image_out_dir=True`；否则统一输出目录。`UpscaleWorker` 增加 `per_image_out_dir`：每图写到 `<原图目录>/超分/`；源图已在 `超分` 目录则写回该目录（避免 `超分/超分` 嵌套）；支持重复超分（`原名_2x_2x.png`/`_2x_4x.png`）。
+  - 全图库模式不支持 AI 分类（按钮会提示先选文件夹）；`全图库` 可反复点以按当前分辨率重取；回文件夹用“选择文件夹...”/“加载图片”。
+- 测试（临时图片/临时索引，未碰真实数据）：全图库 800×400 能取到已超分图 `sandrone_2x`（重复超分）；400×200 只出未超分图（优先超分折叠）；文件夹模式分辨率筛选 2→1；`start_upscale` 在库+空输出时 `per_image_out_dir=True`、库/文件夹+指定输出时 False；`UpscaleWorker` 实际跑出 `columbina_2x.png` 与 `sandrone_2x_2x.png`（同 `超分` 目录、无嵌套）；`py_compile` 通过。
+- 部署：重新打包 exe，C/E 同步（旧 exe 备份 `批量生图_old_20261219_30.exe`）；因用户旧窗口仍在运行，未跑 `--smoke`（单实例锁会阻塞）；旧窗口需关闭后打开新版。
+- 文档：README/使用说明/项目文档/功能大全 §1.12/交接日志 §31 同步。
+
 ## 看图器：数字小键盘 8/4/6/2 平移 + 6 个原神 LoRA 预览（2026-12-19 晚上）
 
 - 用户要求：

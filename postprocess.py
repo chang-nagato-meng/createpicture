@@ -16,10 +16,10 @@ import threading
 import time
 
 from PySide6.QtCore import Qt, QThread, Signal, QFile, QUrl
-from PySide6.QtGui import QBrush, QColor, QDesktopServices
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QImageReader
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -58,10 +58,11 @@ class UpscaleWorker(QThread):
     sig_done = Signal(bool, int, int, int)  # ok, skip, fail, total? (ok, skip, fail, ok+skip+fail)
 
     def __init__(self, images, out_dir, rounds, denoise, skip_existing,
-                 delete_original, stop_event, app_dir):
+                 delete_original, stop_event, app_dir, per_image_out_dir=False):
         super().__init__()
         self.images = list(images)
         self.out_dir = out_dir
+        self.per_image_out_dir = bool(per_image_out_dir)
         self.rounds = max(1, int(rounds))
         self.denoise = int(denoise)
         self.skip_existing = bool(skip_existing)
@@ -101,12 +102,13 @@ class UpscaleWorker(QThread):
             self.sig_log.emit("[错误] 找不到 waifu2x 或 models-cunet：%s" % os.path.join(self.app_dir, "waifu2x"))
             self.sig_done.emit(False, 0, 0, 0)
             return
-        try:
-            os.makedirs(self.out_dir, exist_ok=True)
-        except Exception as e:
-            self.sig_log.emit("[错误] 无法创建输出目录：%s" % e)
-            self.sig_done.emit(False, 0, 0, 0)
-            return
+        if not self.per_image_out_dir:
+            try:
+                os.makedirs(self.out_dir, exist_ok=True)
+            except Exception as e:
+                self.sig_log.emit("[错误] 无法创建输出目录：%s" % e)
+                self.sig_done.emit(False, 0, 0, 0)
+                return
 
         total = len(self.images)
         ok = skip = fail = 0
@@ -117,7 +119,22 @@ class UpscaleWorker(QThread):
                 break
             name = os.path.basename(src)
             base = os.path.splitext(name)[0]
-            final = os.path.join(self.out_dir, base + suffix + ".png")
+            if self.per_image_out_dir:
+                src_dir = os.path.dirname(src)
+                if os.path.basename(src_dir).lower() == "超分":
+                    out_dir = src_dir
+                else:
+                    out_dir = os.path.join(src_dir, "超分")
+            else:
+                out_dir = self.out_dir
+            try:
+                os.makedirs(out_dir, exist_ok=True)
+            except Exception as e:
+                fail += 1
+                self.sig_log.emit("[%d/%d] 失败：无法创建输出目录 %s (%s)" % (idx, total, out_dir, e))
+                self.sig_progress.emit(idx, total)
+                continue
+            final = os.path.join(out_dir, base + suffix + ".png")
             if self.skip_existing and os.path.exists(final):
                 skip += 1
                 if not os.path.exists(image_meta.sidecar_path(final)):
@@ -127,7 +144,7 @@ class UpscaleWorker(QThread):
                 continue
 
             t0 = time.time()
-            tmpdir = tempfile.mkdtemp(prefix=".waifu_", dir=self.out_dir)
+            tmpdir = tempfile.mkdtemp(prefix=".waifu_", dir=out_dir)
             cur = src
             err = None
             try:
@@ -249,6 +266,11 @@ class PostProcessWindow(QDialog):
         self.main = main_win
         self.app_dir = app_dir
         self.folder = ""
+        self.source = "folder"
+        self._folder_files = []
+        self._resolution_filter = None
+        self._size_cache = {}
+        self._auto_out = ""
         self.rows = []
         self._loading = False
         self.upscale_worker = None
@@ -286,6 +308,16 @@ class PostProcessWindow(QDialog):
         self.edit_dir.setPlaceholderText("选择或粘贴一个图片文件夹...")
         self.edit_dir.returnPressed.connect(lambda: self.load_folder())
         row.addWidget(self.edit_dir, 1)
+        self.btn_open_dir = QPushButton("打开文件夹")
+        self.btn_open_dir.setToolTip("用资源管理器打开上面这个文件夹")
+        self.btn_open_dir.clicked.connect(self.open_folder)
+        row.addWidget(self.btn_open_dir)
+        self.btn_library = QPushButton("全图库")
+        self.btn_library.setToolTip(
+            "按当前分辨率从图库索引取出全部匹配图片（含已超分图，可继续重复超分）。\n"
+            "输出目录留空 = 每张图写到各自原图目录下的 超分 文件夹；填了目录 = 全部输出到该目录。")
+        self.btn_library.clicked.connect(lambda *_: self.load_from_library())
+        row.addWidget(self.btn_library)
         self.btn_browse = QPushButton("选择文件夹...")
         self.btn_browse.clicked.connect(self.browse_folder)
         row.addWidget(self.btn_browse)
@@ -294,7 +326,7 @@ class PostProcessWindow(QDialog):
         row.addWidget(self.btn_load)
         root.addLayout(row)
 
-        hint = QLabel("选中文件夹会自动列出图片（可勾选）；AI 分类用 DWPose 人体初筛（CPU，较慢），只给分类，不删图。")
+        hint = QLabel("选中文件夹会自动列出图片（可勾选）；点「全图库」按分辨率从图库索引取图（含已超分图，可继续超分）；AI 分类用 DWPose 人体初筛（CPU，较慢），只给分类，不删图。")
         hint.setStyleSheet("color:#666; font-size:12px;")
         root.addWidget(hint)
 
@@ -324,8 +356,18 @@ class PostProcessWindow(QDialog):
         tools.addStretch(1)
         root.addLayout(tools)
 
+        status = QHBoxLayout()
         self.lbl_counts = QLabel("未加载图片")
-        root.addWidget(self.lbl_counts)
+        status.addWidget(self.lbl_counts, 1)
+        status.addWidget(QLabel("分辨率："))
+        self.btn_resolution = QPushButton("任意")
+        self.btn_resolution.setMinimumWidth(96)
+        self.btn_resolution.setToolTip(
+            "按图片实际分辨率筛选：图库模式按索引（含超分图按其超分后尺寸）；\n"
+            "文件夹模式按当前文件夹图片尺寸。选“任意分辨率”清除。")
+        self.btn_resolution.clicked.connect(self.show_resolution_menu)
+        status.addWidget(self.btn_resolution)
+        root.addLayout(status)
 
         move = QHBoxLayout()
         self.chk_move_bad = QCheckBox("AI 分类后把 疑似/无法判断 移到：")
@@ -423,7 +465,8 @@ class PostProcessWindow(QDialog):
         root.addWidget(self.log)
 
         self._busy_controls = [
-            self.btn_browse, self.btn_load, self.btn_all, self.btn_none, self.btn_inv,
+            self.btn_browse, self.btn_load, self.btn_library, self.btn_resolution,
+            self.btn_all, self.btn_none, self.btn_inv,
             self.combo_filter, self.btn_classify, self.chk_force, self.table,
             self.sp_rounds, self.combo_denoise, self.edit_out, self.btn_out,
             self.chk_skip, self.chk_del, self.btn_start,
@@ -478,9 +521,12 @@ class PostProcessWindow(QDialog):
         folder = os.path.abspath(folder)
         changed = os.path.normcase(folder) != os.path.normcase(self.folder)
         self.folder = folder
+        self.source = "folder"
         self.edit_dir.setText(folder)
         if changed or not self.edit_out.text().strip():
-            self.edit_out.setText(os.path.join(folder, "超分"))
+            auto_out = os.path.join(folder, "超分")
+            self.edit_out.setText(auto_out)
+            self._auto_out = auto_out
 
         files = []
         try:
@@ -493,40 +539,188 @@ class PostProcessWindow(QDialog):
             QMessageBox.warning(self, "读取失败", str(e))
             return
 
-        state = load_pose_state(self.pose_out)
-        self._loading = True
-        self.table.setRowCount(0)
-        self.rows = []
-        for i, p in enumerate(files):
-            self.table.insertRow(i)
-            chk = QTableWidgetItem("")
-            chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-            chk.setCheckState(Qt.Checked)
-            self.table.setItem(i, 0, chk)
-            name_item = QTableWidgetItem(os.path.basename(p))
-            name_item.setToolTip("双击打开图片\n" + p)
-            self.table.setItem(i, 1, name_item)
-            cat_item = QTableWidgetItem("未分类")
-            risk_item = QTableWidgetItem("—")
-            self.table.setItem(i, 2, cat_item)
-            self.table.setItem(i, 3, risk_item)
-            rec = {"path": p, "row": i, "check_item": chk, "cat_item": cat_item,
-                   "risk_item": risk_item, "cat": "未分类"}
-            self.rows.append(rec)
-            ent = state.get(p.lower())
-            if isinstance(ent, dict):
-                self._apply_cat(rec, ent.get("cat") or "未分类", ent.get("risk"))
-        self._loading = False
-
-        self.combo_filter.blockSignals(True)
-        self.combo_filter.setCurrentIndex(0)
-        self.combo_filter.blockSignals(False)
-        self.apply_filter()
-        self.lbl_status.setText("已加载 %d 张" % len(self.rows))
+        self._folder_files = files
+        self._reset_cat_filter()
+        self._populate_folder_rows()
         if not files and not quiet:
             QMessageBox.information(self, "提示", "这个文件夹里没有图片（png/jpg/webp/bmp）。")
         elif files:
             self.append_log("已加载文件夹：%s（%d 张）" % (folder, len(files)))
+
+    def _populate_folder_rows(self):
+        paths = self._folder_files
+        f = self._resolution_filter
+        if f:
+            paths = [p for p in paths if self._image_size(p) == tuple(f)]
+        self._set_rows(paths)
+        self.lbl_status.setText("文件夹：%d / %d 张" % (len(paths), len(self._folder_files)))
+
+    def _reset_cat_filter(self):
+        self.combo_filter.blockSignals(True)
+        self.combo_filter.setCurrentIndex(0)
+        self.combo_filter.blockSignals(False)
+
+    def _set_rows(self, paths):
+        state = load_pose_state(self.pose_out)
+        self._loading = True
+        self.table.blockSignals(True)
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.clearContents()
+            self.table.setRowCount(len(paths))
+            self.rows = []
+            for i, p in enumerate(paths):
+                chk = QTableWidgetItem("")
+                chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+                chk.setCheckState(Qt.Checked)
+                self.table.setItem(i, 0, chk)
+                name_item = QTableWidgetItem(os.path.basename(p))
+                name_item.setToolTip("双击打开图片\n" + p)
+                self.table.setItem(i, 1, name_item)
+                cat_item = QTableWidgetItem("未分类")
+                risk_item = QTableWidgetItem("—")
+                self.table.setItem(i, 2, cat_item)
+                self.table.setItem(i, 3, risk_item)
+                rec = {"path": p, "row": i, "check_item": chk, "cat_item": cat_item,
+                       "risk_item": risk_item, "cat": "未分类"}
+                self.rows.append(rec)
+                ent = state.get(p.lower())
+                if isinstance(ent, dict):
+                    self._apply_cat(rec, ent.get("cat") or "未分类", ent.get("risk"))
+        finally:
+            self.table.setUpdatesEnabled(True)
+            self.table.blockSignals(False)
+            self._loading = False
+        self.apply_filter()
+
+    def _db_path(self):
+        return image_library.DEFAULT_DB_PATH or ""
+
+    def _image_size(self, path):
+        try:
+            if path in self._size_cache:
+                return self._size_cache[path]
+        except Exception:
+            pass
+        size = (0, 0)
+        try:
+            s = QImageReader(path).size()
+            if s.isValid():
+                size = (s.width(), s.height())
+        except Exception:
+            size = (0, 0)
+        try:
+            self._size_cache[path] = size
+        except Exception:
+            pass
+        return size
+
+    def _resolution_label(self):
+        f = self._resolution_filter
+        return ("%d×%d" % (int(f[0]), int(f[1]))) if f else "任意"
+
+    def _update_resolution_button(self):
+        self.btn_resolution.setText(self._resolution_label())
+
+    def _resolution_items(self):
+        if self.source == "library":
+            return image_library.distinct_resolutions(self._db_path())
+        counts = {}
+        for p in self._folder_files:
+            w, h = self._image_size(p)
+            if w > 0 and h > 0:
+                counts[(w, h)] = counts.get((w, h), 0) + 1
+        return [{"width": w, "height": h, "count": n}
+                for (w, h), n in sorted(counts.items(),
+                                        key=lambda kv: (-kv[1], -kv[0][0], -kv[0][1]))]
+
+    def show_resolution_menu(self):
+        menu = QMenu(self)
+        act_any = menu.addAction("任意分辨率")
+        act_any.setData(None)
+        act_any.setCheckable(True)
+        act_any.setChecked(self._resolution_filter is None)
+        try:
+            items = self._resolution_items()
+        except Exception:
+            items = []
+        if items:
+            menu.addSeparator()
+        for it in items:
+            try:
+                w, h, n = int(it["width"]), int(it["height"]), int(it.get("count", 0))
+            except Exception:
+                continue
+            act = menu.addAction("%d×%d（%d 张）" % (w, h, n))
+            act.setData((w, h))
+            act.setCheckable(True)
+            act.setChecked(tuple(self._resolution_filter or ()) == (w, h))
+        chosen = menu.exec(self.btn_resolution.mapToGlobal(self.btn_resolution.rect().bottomLeft()))
+        if chosen is not None:
+            self._set_resolution_filter(chosen.data())
+
+    def _set_resolution_filter(self, value, refresh=True):
+        try:
+            value = (int(value[0]), int(value[1])) if value else None
+        except Exception:
+            value = None
+        self._resolution_filter = value
+        self._update_resolution_button()
+        if not refresh:
+            return
+        if self.source == "library":
+            self.load_from_library(refresh_index=False)
+        else:
+            self._populate_folder_rows()
+
+    def open_folder(self):
+        folder = self.edit_dir.text().strip().strip('"')
+        if not folder or not os.path.isdir(folder):
+            QMessageBox.information(self, "提示", "文件夹不存在。")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+
+    def load_from_library(self, refresh_index=True):
+        if self.is_busy():
+            return
+        db = self._db_path()
+        if refresh_index:
+            try:
+                cfg = {}
+                try:
+                    if self.main is not None:
+                        cfg = self.main.collect_config() or {}
+                except Exception:
+                    cfg = {}
+                roots = image_library.default_roots(cfg)
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                try:
+                    image_library.refresh_index(db, roots=roots,
+                                               config_path=image_library.DEFAULT_CONFIG_PATH)
+                finally:
+                    QApplication.restoreOverrideCursor()
+            except Exception as e:
+                self.append_log("[索引] 增量刷新失败：%s" % e)
+        f = self._resolution_filter
+        w = int(f[0]) if f else None
+        h = int(f[1]) if f else None
+        try:
+            results = image_library.search_images(
+                db_path=db, width=w, height=h, limit=0,
+                prefer_upscaled=True, sort="mtime_desc")
+        except Exception as e:
+            QMessageBox.warning(self, "全图库", "读取图库失败：\n%s" % e)
+            return
+        self.source = "library"
+        self._reset_cat_filter()
+        paths = [r.get("path") for r in results if r.get("path")]
+        self._set_rows(paths)
+        tag = ("（%d×%d）" % (w, h)) if w else "（任意分辨率）"
+        self.lbl_status.setText("全图库：%d 张%s" % (len(paths), tag))
+        self.append_log("全图库：%d 张%s" % (len(paths), tag))
+        auto = getattr(self, "_auto_out", "")
+        if self.edit_out.text().strip() and self.edit_out.text().strip() == auto:
+            self.edit_out.setText("")
 
     def _set_cat_cell(self, rec, cat, risk):
         cat_item = rec["cat_item"]
@@ -599,6 +793,9 @@ class PostProcessWindow(QDialog):
     # ---------------- AI 分类 ----------------
     def start_classify(self):
         if self.is_busy():
+            return
+        if self.source == "library":
+            QMessageBox.information(self, "提示", "「全图库」模式不支持 AI 分类；请先点选一个文件夹。")
             return
         if not self.folder or not os.path.isdir(self.folder):
             QMessageBox.information(self, "提示", "先选择图片文件夹。")
@@ -683,10 +880,11 @@ class PostProcessWindow(QDialog):
             QMessageBox.information(self, "提示", "没有勾选图片。")
             return
         out_dir = self.edit_out.text().strip()
-        if not out_dir:
+        per_image = (self.source == "library" and not out_dir)
+        if not per_image and not out_dir:
             QMessageBox.information(self, "提示", "先设置输出目录。")
             return
-        out_dir = os.path.abspath(out_dir)
+        out_dir = "" if per_image else os.path.abspath(out_dir)
         if self.main is not None and getattr(self.main, "worker", None) and self.main.worker.isRunning():
             ret = QMessageBox.question(self, "GPU 冲突",
                                        "主窗口正在生成图片，同时超分会抢 GPU。仍然开始？")
@@ -695,7 +893,8 @@ class PostProcessWindow(QDialog):
         self.stop_event = threading.Event()
         w = UpscaleWorker(imgs, out_dir, int(self.sp_rounds.value()),
                           int(self.combo_denoise.currentText()), self.chk_skip.isChecked(),
-                          self.chk_del.isChecked(), self.stop_event, self.app_dir)
+                          self.chk_del.isChecked(), self.stop_event, self.app_dir,
+                          per_image_out_dir=per_image)
         self.upscale_worker = w
         w.sig_log.connect(self.append_log)
         w.sig_progress.connect(self.on_upscale_progress)
@@ -704,8 +903,9 @@ class PostProcessWindow(QDialog):
         self.progress.setRange(0, len(imgs))
         self.progress.setValue(0)
         self.lbl_status.setText("超分中 0/%d" % len(imgs))
+        out_desc = "各自 超分 目录" if per_image else out_dir
         self.append_log("—— 开始超分：%d 张，×%d，输出 %s ——" % (
-            len(imgs), 2 ** int(self.sp_rounds.value()), out_dir))
+            len(imgs), 2 ** int(self.sp_rounds.value()), out_desc))
         w.start()
 
     def on_upscale_progress(self, i, total):
