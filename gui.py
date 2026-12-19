@@ -15,11 +15,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QMimeData
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QMimeData, QLockFile
 from PySide6.QtGui import QFont, QPixmap, QDesktopServices, QDrag
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
@@ -49,6 +50,51 @@ auto_gen.STATE_PATH = os.path.join(APP_DIR, "批量进度.json")
 auto_gen.OUTPUT_DIR = os.path.join(APP_DIR, "ComfyUI", "ComfyUI", "output")
 
 CONFIG_PATH = auto_gen.CONFIG_PATH
+
+
+def config_backup_dir():
+    return os.path.join(os.path.dirname(os.path.abspath(CONFIG_PATH)), "配置备份")
+
+
+def backup_config_file(keep=60):
+    """Snapshot the current 配置.json before it is overwritten (auto-backup)."""
+    try:
+        if not CONFIG_PATH or not os.path.exists(CONFIG_PATH):
+            return ""
+        d = config_backup_dir()
+        os.makedirs(d, exist_ok=True)
+        base = time.strftime("%Y%m%d_%H%M%S")
+        ms = int((time.time() % 1) * 1000)
+        dst = os.path.join(d, "配置_%s_%03d.json" % (base, ms))
+        i = 1
+        while os.path.exists(dst):
+            dst = os.path.join(d, "配置_%s_%03d_%d.json" % (base, ms, i))
+            i += 1
+        shutil.copy2(CONFIG_PATH, dst)
+        try:
+            files = sorted(f for f in os.listdir(d) if f.lower().endswith(".json"))
+            for old in files[:-max(1, int(keep))]:
+                os.remove(os.path.join(d, old))
+        except Exception:
+            pass
+        return dst
+    except Exception:
+        return ""
+
+
+def _acquire_single_instance():
+    """One GUI instance per machine (temp lock shared by C/E copies). False = already running."""
+    try:
+        lock = QLockFile(os.path.join(tempfile.gettempdir(), "createpicture_gui.lock"))
+        try:
+            lock.setStaleLockTime(30000)
+        except Exception:
+            pass
+        if lock.tryLock(150):
+            return lock
+        return False
+    except Exception:
+        return None
 
 
 def default_chars():
@@ -2028,7 +2074,8 @@ class MainWindow(QMainWindow):
         self.btn_multi_clear.setObjectName("small")
         self.btn_multi_clear.clicked.connect(self.clear_multi_editor)
         opts.addWidget(self.btn_multi_clear)
-        lay.addLayout(opts)
+        # Put layout/compose/count at the top so 张数 is always visible without scrolling.
+        lay.insertLayout(1, opts)
         lay.addStretch(1)
 
         self.multi_scene.textChanged.connect(self.on_multi_changed)
@@ -2219,6 +2266,7 @@ class MainWindow(QMainWindow):
         try:
             self._store_current_project_lora()
             cfg = self.collect_config()
+            backup_config_file()
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
                 json.dump(cfg, f, ensure_ascii=False, indent=2)
         except Exception as e:
@@ -3114,8 +3162,9 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
-        # 保存配置，方便下次打开
+        # 保存配置，方便下次打开（先自动备份旧文件）
         try:
+            backup_config_file()
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
                 json.dump(cfg, f, ensure_ascii=False, indent=2)
         except Exception as e:
@@ -3276,11 +3325,32 @@ class MainWindow(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     app.setFont(QFont("Microsoft YaHei UI", 10))
+    smoke = "--smoke" in sys.argv
+    lock = _acquire_single_instance()
+    if lock is False:
+        QMessageBox.warning(
+            None, "批量生图",
+            "已经有一个「批量生图」窗口在运行。\n\n"
+            "请先关闭旧窗口（包括旧版 exe），再打开这个窗口。\n"
+            "同一时间只开一个窗口，避免配置被互相覆盖。")
+        return 0
+    app._instance_lock = lock
+    if not smoke:
+        try:
+            backup_config_file()
+        except Exception:
+            pass
     win = MainWindow()
     win.show()
-    if "--smoke" in sys.argv:
+    if smoke:
         QTimer.singleShot(1500, app.quit)
-    return app.exec()
+    rc = app.exec()
+    try:
+        if lock:
+            lock.unlock()
+    except Exception:
+        pass
+    return rc
 
 
 if __name__ == "__main__":

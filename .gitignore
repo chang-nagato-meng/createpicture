@@ -13,6 +13,7 @@ __pycache__/
 
 # 用户隐私 / 本地状态（不进 Git）
 配置.json
+配置备份/
 配置.json.bak*
 批量进度.json
 生图统计.json
