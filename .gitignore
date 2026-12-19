@@ -22,10 +22,11 @@ __pycache__/
 batch_gen.py
 batch_gen.py.bak*
 
-# 个人 LoRA 备注（触发词等）与预览图
+# 个人 LoRA 备注（触发词等）、预览图与排序/分类整理
 LoRA备注.json
 LoRA预览.json
 LoRA预览/
+LoRA整理.json
 
 # 人体初筛 / AI 分类运行结果（含真实图片/文件名，不进 Git）
 人体初筛/结果/

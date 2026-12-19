@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QMimeData, QLockFile
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QMimeData, QLockFile, QPoint
 from PySide6.QtGui import QFont, QPixmap, QDesktopServices, QDrag
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
@@ -264,6 +264,43 @@ def save_lora_notes(notes):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(notes, f, ensure_ascii=False, indent=1)
         os.replace(tmp, LORA_NOTES_PATH)
+    except Exception:
+        pass
+
+
+LORA_ORDER_PATH = os.path.join(SHARED_ROOT if os.path.isdir(SHARED_ROOT) else APP_DIR, "LoRA整理.json")
+
+
+def load_lora_order():
+    """Saved LoRA order (list of file names). Kept in LoRA整理.json with other local LoRA data."""
+    try:
+        with open(LORA_ORDER_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    if isinstance(data, dict):
+        data = data.get("order") or []
+    if isinstance(data, list):
+        return [str(x) for x in data if str(x).strip()]
+    return []
+
+
+def save_lora_order(order):
+    """Persist the full LoRA order; preserve any other keys already in LoRA整理.json."""
+    try:
+        data = {}
+        try:
+            with open(LORA_ORDER_PATH, "r", encoding="utf-8") as f:
+                old = json.load(f)
+            if isinstance(old, dict):
+                data = old
+        except Exception:
+            pass
+        data["order"] = [str(x) for x in (order or [])]
+        tmp = LORA_ORDER_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, LORA_ORDER_PATH)
     except Exception:
         pass
 
@@ -765,6 +802,53 @@ class PromptCard(QFrame):
         event.acceptProposedAction()
 
 
+class LoraDragHandle(QLabel):
+    """Small grab handle for reordering LoRA rows (mouse-driven, no Qt drag/drop)."""
+
+    dragStarted = Signal(object)
+    dragMoved = Signal(object, int)
+    dragFinished = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__("≡", parent)
+        self.setFixedWidth(18)
+        self.setAlignment(Qt.AlignCenter)
+        self.setStyleSheet("color: #888; font-size: 16px;")
+        self.setToolTip("按住拖动调整 LoRA 顺序")
+        self.setCursor(Qt.OpenHandCursor)
+        self._dragging = False
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._dragging = True
+            self.setCursor(Qt.ClosedHandCursor)
+            self.grabMouse()
+            self.dragStarted.emit(self)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            self.dragMoved.emit(self, int(event.globalPosition().toPoint().y()))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._dragging and event.button() == Qt.LeftButton:
+            self._dragging = False
+            self.setCursor(Qt.OpenHandCursor)
+            try:
+                self.releaseMouse()
+            except Exception:
+                pass
+            self.dragFinished.emit(self)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class LoraDialog(QDialog):
     def __init__(self, parent, names, selected, lora_dir="", notes=None):
         super().__init__(parent)
@@ -776,6 +860,14 @@ class LoraDialog(QDialog):
             QCheckBox::indicator:checked { background: #2ea44f; border: 1px solid #2ea44f; }
         """)
         self.rows = []
+        self.row_widgets = []
+        self._row_info = {}
+        self._drag_handle = None
+        self._drag_row_widget = None
+        self._drag_last_y = None
+        self._autoscroll = QTimer(self)
+        self._autoscroll.setInterval(60)
+        self._autoscroll.timeout.connect(self._autoscroll_tick)
         self.preview_map = load_lora_previews()
         sel = {}
         note_map = dict(notes or {})
@@ -792,19 +884,32 @@ class LoraDialog(QDialog):
         for n in sel:
             if n not in all_names:
                 all_names.append(n)
+        order = load_lora_order()
+        pos = {n: i for i, n in enumerate(order)}
+        all_names.sort(key=lambda n: pos.get(n, 10 ** 9))
         layout = QVBoxLayout(self)
         tip = QLabel("勾选要启用的 LoRA，设强度（建议 0.6–0.9），可填备注（触发词/底模/版本/来源）。触发词要写进人物提示词里。\nLoRA 目录：" + (lora_dir or "（未找到）"))
         tip.setWordWrap(True)
         layout.addWidget(tip)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        self.scroll = scroll
         host = QWidget()
         v = QVBoxLayout(host)
         v.setContentsMargins(4, 4, 4, 4)
         v.setSpacing(6)
+        self._list_layout = v
         known = set(names)
         for n in all_names:
-            outer = QHBoxLayout()
+            roww = QWidget()
+            outer = QHBoxLayout(roww)
+            outer.setContentsMargins(0, 0, 0, 0)
+            outer.setSpacing(6)
+            handle = LoraDragHandle(roww)
+            handle.dragStarted.connect(self._on_lora_drag_start)
+            handle.dragMoved.connect(self._on_lora_drag_move)
+            handle.dragFinished.connect(self._on_lora_drag_finish)
+            outer.addWidget(handle)
             thumb = PreviewLabel()
             thumb.setFixedSize(96, 96)
             thumb.setAlignment(Qt.AlignCenter)
@@ -842,8 +947,10 @@ class LoraDialog(QDialog):
             line2.addWidget(note, 1)
             right.addLayout(line2)
             outer.addLayout(right, 1)
-            v.addLayout(outer)
+            v.addWidget(roww)
+            self.row_widgets.append(roww)
             self.rows.append((n, cb, sp, note, thumb))
+            self._row_info[roww] = (n, cb, sp, note, thumb)
             self._apply_thumb(thumb, n)
         if not all_names:
             v.addWidget(QLabel("（没有找到 LoRA 文件）"))
@@ -854,6 +961,84 @@ class LoraDialog(QDialog):
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
+
+    def _on_lora_drag_start(self, handle):
+        self._drag_handle = handle
+        self._drag_row_widget = handle.parentWidget()
+        self._drag_last_y = None
+        self._autoscroll.stop()
+
+    def _on_lora_drag_move(self, handle, global_y):
+        if handle is not self._drag_handle:
+            return
+        self._drag_last_y = int(global_y)
+        self._move_dragged_row(self._drag_last_y)
+        self._maybe_autoscroll()
+
+    def _on_lora_drag_finish(self, handle):
+        if handle is not self._drag_handle:
+            return
+        self._autoscroll.stop()
+        self._drag_handle = None
+        self._drag_row_widget = None
+        self._drag_last_y = None
+        save_lora_order([r[0] for r in self.rows])
+
+    def _move_dragged_row(self, global_y):
+        row = self._drag_row_widget
+        if row is None or row not in self.row_widgets:
+            return
+        widgets = self.row_widgets
+        idx = widgets.index(row)
+        new_idx = 0
+        for w in widgets:
+            if w is row:
+                continue
+            cy = w.mapToGlobal(w.rect().center()).y()
+            if global_y > cy:
+                new_idx += 1
+        if new_idx == idx:
+            return
+        self._list_layout.removeWidget(row)
+        self._list_layout.insertWidget(new_idx, row)
+        self._list_layout.activate()
+        widgets.pop(idx)
+        widgets.insert(new_idx, row)
+        self.rows = [self._row_info[w] for w in self.row_widgets]
+
+    def _maybe_autoscroll(self):
+        if self._drag_row_widget is None or self._drag_last_y is None:
+            self._autoscroll.stop()
+            return
+        vp = self.scroll.viewport()
+        local_y = vp.mapFromGlobal(QPoint(0, self._drag_last_y)).y()
+        bar = self.scroll.verticalScrollBar()
+        up = local_y < 40 and bar.value() > bar.minimum()
+        down = local_y > vp.height() - 40 and bar.value() < bar.maximum()
+        if up or down:
+            if not self._autoscroll.isActive():
+                self._autoscroll.start()
+        else:
+            self._autoscroll.stop()
+
+    def _autoscroll_tick(self):
+        if self._drag_row_widget is None or self._drag_last_y is None:
+            self._autoscroll.stop()
+            return
+        vp = self.scroll.viewport()
+        local_y = vp.mapFromGlobal(QPoint(0, self._drag_last_y)).y()
+        bar = self.scroll.verticalScrollBar()
+        moved = False
+        if local_y < 40 and bar.value() > bar.minimum():
+            bar.setValue(max(bar.minimum(), bar.value() - 28))
+            moved = True
+        elif local_y > vp.height() - 40 and bar.value() < bar.maximum():
+            bar.setValue(min(bar.maximum(), bar.value() + 28))
+            moved = True
+        if moved:
+            self._move_dragged_row(self._drag_last_y)
+        else:
+            self._autoscroll.stop()
 
     def _preview_path(self, name):
         fn = self.preview_map.get(name)

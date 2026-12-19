@@ -1,5 +1,17 @@
 # 更新记录
 
+## LoRA 选择框：拖动排序 + 现有 LoRA 预排（2026-12-19 晚上）
+
+- 用户需求：LoRA 选择框加拖动排序；先把现有 LoRA 按“画风 → 防崩坏 → 角色 → NSFW”排好（分类/自定义集合以后再做）。
+- 实现（`gui.py`）：
+  - `LoraDialog` 每行改为行控件（`row_widgets`/`_row_info`），左侧新增 `LoraDragHandle`（≡）：鼠标按下 `grabMouse`、移动按行中心换位、释放保存；边缘自动滚动（`_maybe_autoscroll/_autoscroll_tick`）。
+  - 顺序存本地 `LoRA整理.json`（`load_lora_order/save_lora_order`，保留其他键；后续分类共用该文件）；`.gitignore` 加 `LoRA整理.json`。
+  - 打开时按保存顺序排列（新 LoRA 追加在后、保持原相对顺序）；`result_loras()` 按当前顺序输出 → 生成配置的 LoRA 链顺序跟随拖动。
+  - 初始顺序：画风（azurlane_illus → blue_archive-ixl-style → BlueArchive-000008）→ 防崩坏（Better-Hands-IL → fingers_adjuster → highresbodyfix）→ 角色（femme-illustrious3 → Femme_Soule → iColumbina → Mavuika → Odette → sandrone → Skirk → vodyanitsa）→ NSFW（boundFrame → device-bondage → Frame_Bondage → Fucking_Machine → LegSplitBondage → metalBondageFrame → spreadLegBondage）；共 21 个。
+- 测试：离屏 `LoraDialog`（临时顺序文件）：按保存顺序打开、拖到底/拖到顶换位、保存 JSON、`result_loras()` 顺序、新 LoRA 追加；QTest 真实鼠标拖手柄 start/move/finish；`py_compile` 通过；真实 E 盘 21 个文件按 `LoRA整理.json` 顺序显示。
+- 部署：重新打包 exe，C/E 同步；旧 exe 备份 `批量生图_old_20261219_32.exe`；`--smoke` 退出 0。
+- 文档：README/使用说明/项目文档/功能大全 §1.5/交接日志 §32 同步。
+
 ## 超分页与图库联动：分辨率筛选 / 全图库 / 打开文件夹（2026-12-19 晚上）
 
 - 用户需求：超分页加图库那种分辨率筛选；加“打开文件夹”“全图库”按钮；点全图库自动索引全图库符合要求的图进行超分；要能取到已超分图做重复超分（例如 3440×1440 → 6880×2880）。
