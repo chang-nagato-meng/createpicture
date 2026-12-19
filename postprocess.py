@@ -927,6 +927,21 @@ class PostProcessWindow(QDialog):
             self.classify_worker.cancel()
 
     # ---------------- 关闭/清理 ----------------
+    # ---------------- 嵌入式页面：Esc 不能把整页隐藏 ----------------
+    def keyPressEvent(self, event):
+        if getattr(self, "embedded", False) and event.key() == Qt.Key_Escape:
+            # QDialog otherwise treats Esc as reject()/hide; the upscale worker keeps
+            # running in the background, leaving the tab blank. Swallow Esc while embedded.
+            event.ignore()
+            return
+        super().keyPressEvent(event)
+
+    def reject(self):
+        if getattr(self, "embedded", False):
+            # Never hide the embedded page via QDialog.reject() (Esc, etc.).
+            return
+        super().reject()
+
     def _reset_main_toggle(self):
         btn = getattr(self.main, "btn_post", None)
         if btn is not None:

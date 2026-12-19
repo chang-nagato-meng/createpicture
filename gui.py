@@ -2171,6 +2171,12 @@ class MainWindow(QMainWindow):
             cur = self.edit_out.text().strip()
             if cur and os.path.isdir(cur):
                 self.post_win.load_folder(cur)
+        try:
+            # If the embedded page was ever hidden (old Esc bug), restore it on tab switch.
+            self.post_win.show()
+            self.post_win.raise_()
+        except Exception:
+            pass
         return self.post_win
 
     def _ensure_lookup_page(self):
@@ -2178,6 +2184,11 @@ class MainWindow(QMainWindow):
             self.lookup_win = ImageLookupDialog(
                 self, IMAGE_DB_PATH, embedded=True, on_close=self._close_lookup_tab)
             self.lookup_page.layout().addWidget(self.lookup_win)
+        try:
+            self.lookup_win.show()
+            self.lookup_win.raise_()
+        except Exception:
+            pass
         return self.lookup_win
 
     def _close_lookup_tab(self):

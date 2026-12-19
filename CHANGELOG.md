@@ -1,5 +1,17 @@
 # 更新记录
 
+## 修复 Esc 把嵌入式超分/图库页整页隐藏（2026-12-20 凌晨）
+
+- 现象：超分运行中按 **Esc**（104 键盘左上角），窗口只剩顶部三个标签、内容整块空白，但超分 worker 仍在后台继续跑、文件仍在写。
+- 根因：`PostProcessWindow` 是嵌入式页面，但继承 `QDialog`；Esc 触发 `QDialog.reject()` 把自身隐藏（不调用 `closeEvent`，所以 worker 不停）。切回超分页时 `_ensure_post_page` 也没重新 `show()`，所以一直白着。
+- 修复：
+  - `PostProcessWindow` 增加 `keyPressEvent`：`embedded=True` 时吞掉 Esc；增加 `reject()`：`embedded=True` 时直接 return，不隐藏；独立弹窗仍可 Esc 关闭；
+  - `MainWindow._ensure_post_page()` / `_ensure_lookup_page()` 在确保页面存在后调用 `show()` + `raise_()`，切到超分/图库页、点“超分”按钮都会恢复；
+  - 图库 `ImageLookupDialog` 原有 `reject()`→`on_close` 逻辑保留，另加 `show()` 保护。
+- 测试：临时配置 + offscreen：嵌入式超分页按 Esc 后 `isVisible()` 仍为 True、当前 tab 仍是超分；`reject()` 不隐藏；强制 `hide()` 后切走再切回能恢复；`toggle_post` 恢复；C/E smoke 通过。
+- 发布：exe **2026-12-20 02:04:03**；未重跑/未删除用户超分输出；结果仍在 `新建文件夹 (4)\超分\超分`（用户确认少 1 张无所谓，不核对）。
+- 说明：新 exe 要关旧窗口重开；已跑完的超分结果直接重开即可看到；以后 Esc 不会再隐藏超分/图库页。
+
 ## 看图器收藏 + 图库“仅收藏”筛选（2026-12-20 凌晨）
 
 - 用户需求：给看图器加收藏功能；快捷键用数字小键盘 5，且和别的键一样受 NumLock 影响（关 = 触发，开 = 无动作）。
