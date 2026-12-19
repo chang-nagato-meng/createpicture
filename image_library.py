@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """SQLite index + search for generated images (disposable cache built from PNG/sidecar)."""
+import hashlib
 import io
 import json
 import os
@@ -134,6 +135,8 @@ def default_roots(cfg=None):
         _add_root(dirs, os.path.join(d, "待上传"))
         _add_root(dirs, os.path.join(os.path.dirname(d), "ComfyUI", "ComfyUI", "output"))
         _add_root(dirs, os.path.join(d, "ComfyUI", "ComfyUI", "output"))
+        # 超分输出常见旁路目录（如 ComfyUI/ComfyUI/output_2x）；否则重建/增量会把手动超分图漏掉。
+        _add_root(dirs, os.path.join(os.path.dirname(d), "output_2x"))
     # de-dupe and drop nested duplicates
     clean = []
     for d in sorted(set(dirs), key=lambda x: len(x)):
@@ -224,7 +227,7 @@ def _score(rec):
     return s
 
 
-def record_from_path(path, projects=None):
+def record_from_path(path, projects=None, sha=None):
     meta = image_meta.read_image_meta(path, projects)
     meta = apply_project_aliases(meta, projects)
     try:
@@ -232,10 +235,11 @@ def record_from_path(path, projects=None):
         size, mtime = st.st_size, st.st_mtime
     except OSError:
         size, mtime = None, None
-    try:
-        sha = image_meta.sha256_file(path)
-    except Exception:
-        sha = None
+    if not sha:
+        try:
+            sha = image_meta.sha256_file(path)
+        except Exception:
+            sha = None
     proj = meta.get("project") or {}
     ch = meta.get("character") or {}
     loras = meta.get("loras") or []
@@ -296,28 +300,144 @@ def _insert_record(con, rec, now):
     return iid
 
 
-def rebuild_index(db_path=None, roots=None, config_path=None, progress=None):
-    """Scan roots from scratch; de-dupe by content hash; rebuild disposable SQLite index."""
+def _structure_signature(cfg):
+    """Fingerprint config project/character names + aliases (not prompts/counts/LoRA)."""
+    projects = []
+    for p in cfg.get("projects") or []:
+        projects.append({
+            "name": str(p.get("name") or ""),
+            "characters": [str(c.get("name") or "") for c in (p.get("characters") or [])],
+        })
+    payload = {"projects": projects, "aliases": load_project_aliases()}
+    return hashlib.sha1(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _parse_time_epoch(text):
+    try:
+        return time.mktime(time.strptime(str(text), "%Y-%m-%d %H:%M:%S"))
+    except Exception:
+        return 0.0
+
+
+def _row_to_record(row, loras):
+    """Reconstruct a scan record from an existing DB row (no disk read / no hashing)."""
+    def _loads(s, default):
+        try:
+            v = json.loads(s or "")
+            return v if isinstance(v, type(default)) else default
+        except Exception:
+            return default
+    return {
+        "sha256": row["sha256"],
+        "path": row["path"],
+        "filename": row["filename"],
+        "size": row["size"],
+        "mtime": row["mtime"],
+        "project_index": row["project_index"],
+        "project_name": row["project_name"] or "",
+        "char_index": row["char_index"],
+        "char_name": row["char_name"] or "",
+        "k": row["k"],
+        "prompt": row["prompt"] or "",
+        "negative": row["negative"] or "",
+        "seed": row["seed"],
+        "model": row["model"] or "",
+        "profile": row["profile"] or "",
+        "loras": loras or [],
+        "params": _loads(row["params_json"], {}),
+        "created_at": row["created_at"] or "",
+        "metadata_source": row["metadata_source"] or "none",
+        "comfy_prompt_id": row["comfy_prompt_id"] or "",
+        "prompt_norm": row["prompt_norm"] or "",
+        "derived_from": row["derived_from"] or "",
+        "derived_from_name": row["derived_from_name"] or "",
+        "is_upscale": int(row["is_upscale"] or 0),
+        "upscale": _loads(row["upscale_json"], {}) if row["upscale_json"] else None,
+    }
+
+
+def _build_index(db_path=None, roots=None, config_path=None, progress=None, incremental=False):
+    """Build the index. incremental=True reuses unchanged rows (stat + metadata check)."""
     db_path = db_path or DEFAULT_DB_PATH
     t0 = time.time()
     cfg = load_config(config_path)
     roots = list(roots) if roots is not None else default_roots(cfg)
     projects = cfg.get("projects") or []
+    cur_sig = _structure_signature(cfg)
+    old_rows = {}
+    old_meta = {}
+    if incremental and os.path.exists(db_path):
+        try:
+            con0 = _connect(db_path)
+            try:
+                ensure_schema(con0)
+                old_meta = {r["key"]: r["value"] for r in con0.execute("SELECT key,value FROM meta")}
+                lmap = {}
+                for lr in con0.execute("SELECT image_id,name,strength FROM image_loras ORDER BY rowid"):
+                    lmap.setdefault(lr["image_id"], []).append(
+                        {"name": lr["name"], "strength": lr["strength"]})
+                for r in con0.execute("SELECT * FROM images"):
+                    old_rows[os.path.normcase(r["path"])] = (r, lmap.get(r["id"], []))
+            finally:
+                con0.close()
+        except Exception:
+            old_rows = {}
+            old_meta = {}
+    old_sig = ""
+    try:
+        old_sig = json.loads(old_meta.get("structure_hash", '""'))
+    except Exception:
+        old_sig = ""
+    structure_changed = bool(old_rows and old_sig != cur_sig)
+    force_meta = bool((not incremental) or (not old_rows) or structure_changed)
+
     files = iter_image_files(roots)
     total = len(files)
     groups = {}
     errors = 0
-    with_meta = 0
+    reused = 0
+    refreshed = 0
     for n, path in enumerate(files, 1):
         try:
-            rec = record_from_path(path, projects)
-            if rec.get("sha256"):
-                key = rec["sha256"]
+            old_pack = old_rows.get(os.path.normcase(path)) if incremental else None
+            old_row = old_pack[0] if old_pack else None
+            reuse = False
+            cached_sha = None
+            if old_row is not None:
+                try:
+                    st = os.stat(path)
+                    same_file = (old_row["size"] == st.st_size
+                                 and abs((old_row["mtime"] or 0) - st.st_mtime) < 0.01)
+                except OSError:
+                    same_file = False
+                if same_file:
+                    sp = image_meta.sidecar_path(path)
+                    side_exists = os.path.isfile(sp)
+                    old_source = old_row["metadata_source"] or "none"
+                    side_ok = False
+                    if side_exists:
+                        if old_source == "sidecar":
+                            try:
+                                idx_epoch = _parse_time_epoch(old_row["indexed_at"])
+                                side_ok = idx_epoch > 0 and os.path.getmtime(sp) <= idx_epoch + 0.5
+                            except Exception:
+                                side_ok = False
+                    else:
+                        side_ok = old_source != "sidecar"
+                    reuse = bool(side_ok and not force_meta)
+                    if not reuse and old_row["sha256"]:
+                        cached_sha = old_row["sha256"]
+                if reuse:
+                    rec = _row_to_record(old_row, old_pack[1])
+                    reused += 1
+                else:
+                    rec = record_from_path(path, projects, sha=cached_sha)
+                    refreshed += 1
             else:
-                key = "path:" + os.path.normcase(rec["path"])
+                rec = record_from_path(path, projects)
+                refreshed += 1
+            key = rec["sha256"] if rec.get("sha256") else "path:" + os.path.normcase(rec["path"])
             groups.setdefault(key, []).append(rec)
-            if rec.get("metadata_source") != "none":
-                with_meta += 1
         except Exception:
             errors += 1
         if progress and (n % 50 == 0 or n == total):
@@ -325,13 +445,13 @@ def rebuild_index(db_path=None, roots=None, config_path=None, progress=None):
                 progress(n, total)
             except Exception:
                 pass
+
     unique = []
     duplicates = 0
     for key, recs in groups.items():
         duplicates += max(0, len(recs) - 1)
         recs.sort(key=lambda r: (_score(r), r.get("mtime") or 0), reverse=True)
         unique.append(recs[0])
-    # prefer newer images first for UI
     unique.sort(key=lambda r: (r.get("mtime") or 0), reverse=True)
     now = image_meta.now_str()
     con = _connect(db_path)
@@ -352,8 +472,15 @@ def rebuild_index(db_path=None, roots=None, config_path=None, progress=None):
             "elapsed": round(time.time() - t0, 2),
             "last_scan": now,
             "roots": roots,
+            "mode": "incremental" if incremental else "full",
+            "reused": reused,
+            "refreshed": refreshed,
+            "structure_changed": structure_changed,
+            "force_meta": force_meta,
         }
-        for k, v in stats.items():
+        meta_out = dict(stats)
+        meta_out["structure_hash"] = cur_sig
+        for k, v in meta_out.items():
             con.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
                         (str(k), json.dumps(v, ensure_ascii=False)))
         con.commit()
@@ -364,6 +491,19 @@ def rebuild_index(db_path=None, roots=None, config_path=None, progress=None):
         con.close()
     stats["db_path"] = db_path
     return stats
+
+
+def rebuild_index(db_path=None, roots=None, config_path=None, progress=None):
+    """Full rebuild: re-hash and re-read every image. Use for first build / repair."""
+    return _build_index(db_path, roots, config_path, progress, incremental=False)
+
+
+def refresh_index(db_path=None, roots=None, config_path=None, progress=None):
+    """Incremental refresh: reuse unchanged images; only read new/changed files.
+
+    Config project/character/alias changes trigger a metadata-only re-read (hashes reused).
+    """
+    return _build_index(db_path, roots, config_path, progress, incremental=True)
 
 
 def upsert_generated(image_path, db_path=None):

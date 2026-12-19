@@ -495,10 +495,14 @@ class ImageLookupDialog(QDialog):
         self.btn_clear = QPushButton("清空条件")
         self.btn_clear.clicked.connect(self.clear_search)
         r4.addWidget(self.btn_clear)
-        self.btn_refresh = QPushButton("刷新/重建索引")
-        self.btn_refresh.setToolTip("扫描当前配置相关的图片目录，按内容去重后重建 SQLite 索引")
-        self.btn_refresh.clicked.connect(self.refresh_index)
+        self.btn_refresh = QPushButton("增量刷新")
+        self.btn_refresh.setToolTip("增量刷新：未变的图片直接复用索引（不读盘、不重新哈希）；只重读新增/修改/删除、sidecar 变动，以及项目/角色/别名变化")
+        self.btn_refresh.clicked.connect(lambda: self.refresh_index(full=False))
         r4.addWidget(self.btn_refresh)
+        self.btn_rebuild = QPushButton("全量重建")
+        self.btn_rebuild.setToolTip("全量重建：重新扫描并重新哈希全部图片；首次建库、索引损坏、去重修复时用，耗时较长")
+        self.btn_rebuild.clicked.connect(lambda: self.refresh_index(full=True))
+        r4.addWidget(self.btn_rebuild)
         self.btn_orphans = QPushButton("清理孤立JSON")
         self.btn_orphans.setToolTip("图片已删除、但 sidecar JSON 还在的孤立文件；找到后确认并移到回收站（不删图片）")
         self.btn_orphans.clicked.connect(self.clean_orphans)
@@ -696,26 +700,40 @@ class ImageLookupDialog(QDialog):
         self.table.setRowCount(0)
         self._update_selection_actions()
 
-    def refresh_index(self):
-        QApplication.setOverrideCursor(Qt.WaitCursor)
+    def refresh_index(self, full=False):
+        """Incremental refresh by default; full=True re-hashes and re-reads everything."""
         self.btn_refresh.setEnabled(False)
+        self.btn_rebuild.setEnabled(False)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             cfg = self._cfg()
             roots = image_library.default_roots(cfg)
-            stats = image_library.rebuild_index(self.db_path, roots=roots,
-                                                config_path=image_library.DEFAULT_CONFIG_PATH)
+            if full:
+                stats = image_library.rebuild_index(self.db_path, roots=roots,
+                                                    config_path=image_library.DEFAULT_CONFIG_PATH)
+            else:
+                stats = image_library.refresh_index(self.db_path, roots=roots,
+                                                    config_path=image_library.DEFAULT_CONFIG_PATH)
         except Exception as e:
-            self.btn_refresh.setEnabled(True)
-            QMessageBox.warning(self, "索引失败", "重建索引失败：\n%s" % e)
+            QMessageBox.warning(self, "索引失败", "%s失败：\n%s" % ("全量重建" if full else "增量刷新", e))
             return
         finally:
             QApplication.restoreOverrideCursor()
-        self.btn_refresh.setEnabled(True)
+            self.btn_refresh.setEnabled(True)
+            self.btn_rebuild.setEnabled(True)
         self._reload_index_and_filters()
         self.run_search()
-        self.lbl_results.setText("索引完成：扫描 %d 个文件，去重后 %d 张，重复 %d 个，用时 %.1fs ｜ %s" % (
-            stats.get("total_files", 0), stats.get("unique_images", 0),
-            stats.get("duplicates", 0), stats.get("elapsed", 0), self.lbl_results.text()))
+        if full:
+            msg = "全量重建：扫描 %d 个文件，去重后 %d 张，重复 %d 个，用时 %.1fs" % (
+                stats.get("total_files", 0), stats.get("unique_images", 0),
+                stats.get("duplicates", 0), stats.get("elapsed", 0))
+        else:
+            extra = "；首次增量或配置/别名变化，已重读元数据" if stats.get("structure_changed") else ""
+            msg = "增量刷新：扫描 %d，复用 %d，重读 %d，去重后 %d 张，重复 %d 个，用时 %.1fs%s" % (
+                stats.get("total_files", 0), stats.get("reused", 0), stats.get("refreshed", 0),
+                stats.get("unique_images", 0), stats.get("duplicates", 0),
+                stats.get("elapsed", 0), extra)
+        self.lbl_results.setText("%s ｜ %s" % (msg, self.lbl_results.text()))
 
     def _combo_value(self, combo):
         if combo is getattr(self, "cmb_project", None):
