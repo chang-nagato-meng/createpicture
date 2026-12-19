@@ -1148,6 +1148,7 @@ class ProjectRolesPanel(QWidget):
         head = QHBoxLayout()
         title = QLabel("项目角色")
         title.setObjectName("rtitle")
+        self.lbl_title = title
         head.addWidget(title)
         head.addStretch(1)
         self.btn_hide = QPushButton("收起")
@@ -1218,7 +1219,13 @@ class ProjectRolesPanel(QWidget):
             self.lbl_summary.setText("")
             self._loading = False
             return
+        if _is_multi_project(proj):
+            self._refresh_multi(proj)
+            self._loading = False
+            return
         chars = proj.get("characters", [])
+        if hasattr(self, "lbl_title"):
+            self.lbl_title.setText("项目角色")
         self.lbl_project.setText("[%02d] %s" % (self.project_index + 1, proj.get("name") or ""))
         for ci, ch in enumerate(chars):
             row = QFrame()
@@ -1249,12 +1256,63 @@ class ProjectRolesPanel(QWidget):
         self._update_summary()
         self._loading = False
 
+    def _refresh_multi(self, proj):
+        """Double-person project: list its 人物 groups with 跑/不跑 + 张数, like single characters."""
+        if hasattr(self, "lbl_title"):
+            self.lbl_title.setText("项目人物（双人）")
+        m = _multi_config(proj)
+        groups = m.get("groups") or []
+        self.lbl_project.setText("[%02d] %s  ·  %d 组人物" % (
+            self.project_index + 1, proj.get("name") or "", len(groups)))
+        for gi, g in enumerate(groups):
+            row = QFrame()
+            row.setObjectName("roleRow")
+            h = QHBoxLayout(row)
+            h.setContentsMargins(8, 5, 8, 5)
+            h.setSpacing(8)
+            on = bool(g.get("enabled", True))
+            cb = QCheckBox()
+            cb.setChecked(on)
+            cb.setToolTip("勾选=这组人物参与生成；取消=不跑（保留提示词/场景）")
+            lname = str((g.get("left") or {}).get("name") or "角色A")
+            rname = str((g.get("right") or {}).get("name") or "角色B")
+            lab = QLabel("人物%d：%s×%s" % (gi + 1, lname, rname))
+            lab.setStyleSheet("" if on else "color: #999;")
+            lp = str((g.get("left") or {}).get("prompt") or "").strip()
+            rp = str((g.get("right") or {}).get("prompt") or "").strip()
+            if not lp or not rp:
+                tip = "（左右 prompt 未填全，即使勾选也不会生成）"
+            else:
+                tip = "场景：%s\n左：%s\n右：%s" % (str(g.get("scene") or ""), lp, rp)
+            lab.setToolTip(tip[:420] + ("..." if len(tip) > 420 else ""))
+            sp = QSpinBox()
+            sp.setRange(1, 999)
+            sp.setValue(max(1, int(g.get("count", 1) or 1)))
+            sp.setFixedWidth(72)
+            sp.setToolTip("这组人物跑几张")
+            cb.toggled.connect(lambda v, i=gi: self._on_multi_enabled(i, bool(v)))
+            sp.valueChanged.connect(lambda v, i=gi: self._on_multi_count(i, int(v)))
+            h.addWidget(cb)
+            h.addWidget(lab, 1)
+            h.addWidget(QLabel("张"))
+            h.addWidget(sp)
+            self.rows_layout.insertWidget(self.rows_layout.count() - 1, row)
+            self.rows.append({"frame": row, "cb": cb, "label": lab, "spin": sp, "gi": gi})
+        self._update_summary()
+
     def _update_summary(self):
         proj = None
         if 0 <= self.project_index < len(self.win.projects):
             proj = self.win.projects[self.project_index]
         if proj is None:
             self.lbl_summary.setText("")
+            return
+        if _is_multi_project(proj):
+            m = _multi_config(proj)
+            groups = m.get("groups") or []
+            enabled = sum(1 for g in groups if g.get("enabled", True))
+            self.lbl_summary.setText("启用 %d/%d 组 · 共 %d 张" % (
+                enabled, len(groups), _multi_job_count(proj)))
             return
         chars = proj.get("characters", [])
         enabled = sum(1 for c in chars if _char_enabled(c))
@@ -1276,10 +1334,31 @@ class ProjectRolesPanel(QWidget):
         self.win.set_character_count(self.project_index, ci, value, refresh_panel=False)
         self._update_summary()
 
+    def _on_multi_enabled(self, gi, checked):
+        if self._loading:
+            return
+        self.win.set_multi_group_enabled(self.project_index, gi, checked, refresh_panel=False)
+        if 0 <= gi < len(self.rows):
+            self.rows[gi]["label"].setStyleSheet("" if checked else "color: #999;")
+        self._update_summary()
+
+    def _on_multi_count(self, gi, value):
+        if self._loading:
+            return
+        self.win.set_multi_group_count(self.project_index, gi, value, refresh_panel=False)
+        self._update_summary()
+
     def _set_all(self, on):
         if not (0 <= self.project_index < len(self.win.projects)):
             return
         proj = self.win.projects[self.project_index]
+        if _is_multi_project(proj):
+            m = _multi_config(proj)
+            for g in m.get("groups") or []:
+                g["enabled"] = bool(on)
+            self.win.apply_multi_group_change(self.project_index, refresh_panel=False)
+            self.refresh()
+            return
         for ch in proj.get("characters", []):
             ch["enabled"] = bool(on)
         self.win.apply_character_change(self.project_index, refresh_panel=False)
@@ -1445,7 +1524,7 @@ class ProjectQueuePanel(QWidget):
         self.lbl_queue_status.setStyleSheet("color: #666;")
         head.addWidget(self.lbl_queue_status, 1)
         lay.addLayout(head)
-        hint = QLabel("勾选=项目参与队列；按住条目上下拖动排序；普通项目点行可在右侧改角色张数/是否参与；双人项目直接用编辑器。日志在主窗口。")
+        hint = QLabel("勾选=项目参与队列；按住条目上下拖动排序；点项目行可在右侧改“张数/跑不跑”（单人=角色，双人=人物组）。日志在主窗口。")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
@@ -2890,11 +2969,6 @@ class MainWindow(QMainWindow):
             return
         if not (0 <= project_index < len(self.projects)):
             return
-        if _is_multi_project(self.projects[project_index]):
-            # 双人项目没有角色级开关；不显示角色栏
-            if self.roles_panel.isVisible():
-                self.hide_roles_panel()
-            return
         try:
             self.save_ui()
         except Exception:
@@ -2921,13 +2995,60 @@ class MainWindow(QMainWindow):
     def _refresh_roles_panel(self):
         try:
             if getattr(self, "roles_panel", None) is not None and self.roles_panel.isVisible():
-                pi = getattr(self.roles_panel, "project_index", -1)
-                if 0 <= pi < len(self.projects) and _is_multi_project(self.projects[pi]):
-                    self.hide_roles_panel()
-                    return
                 self.roles_panel.refresh()
         except Exception:
             pass
+
+    # ---------------- 双人项目：人物组 跑/不跑 + 张数（右侧面板） ----------------
+    def set_multi_group_enabled(self, project_index, group_index, enabled, refresh_panel=True):
+        try:
+            proj = self.projects[int(project_index)]
+            m = _multi_config(proj)
+            g = m["groups"][int(group_index)]
+            g["enabled"] = bool(enabled)
+            _sync_multi_active(m)
+        except Exception:
+            return
+        self.apply_multi_group_change(int(project_index), refresh_panel=refresh_panel)
+
+    def set_multi_group_count(self, project_index, group_index, count, refresh_panel=True):
+        try:
+            proj = self.projects[int(project_index)]
+            m = _multi_config(proj)
+            g = m["groups"][int(group_index)]
+            g["count"] = max(1, min(999, int(count)))
+            _sync_multi_active(m)
+        except Exception:
+            return
+        self.apply_multi_group_change(int(project_index), refresh_panel=refresh_panel)
+
+    def apply_multi_group_change(self, project_index, refresh_panel=True):
+        try:
+            project_index = int(project_index)
+        except Exception:
+            return
+        # Keep main multi editor in sync when the active group was changed from the side panel.
+        if 0 <= project_index == self.pidx:
+            try:
+                m = _multi_config(self.projects[project_index])
+                gi = max(0, min(int(m.get("active", 0) or 0), len(m["groups"]) - 1))
+                g = m["groups"][gi]
+                self._multi_loading = True
+                try:
+                    self.chk_multi_run.setChecked(bool(g.get("enabled", True)))
+                    self.multi_count.setValue(max(1, int(g.get("count", 1) or 1)))
+                finally:
+                    self._multi_loading = False
+                self._update_multi_group_label()
+            except Exception:
+                pass
+        try:
+            self.save_config()
+        except Exception:
+            pass
+        self.refresh_queue_list()
+        if refresh_panel:
+            self._refresh_roles_panel()
 
     def set_character_enabled(self, project_index, char_index, enabled, refresh_panel=True):
         try:
