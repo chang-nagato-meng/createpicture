@@ -50,6 +50,8 @@ def _lora_sig(loras):
 class ImageViewerDialog(QDialog):
     """Built-in image viewer: prev/next within the current search results, close."""
 
+    PAN_STEP = 80
+
     def __init__(self, parent, paths, index=0, projects=None):
         super().__init__(parent)
         self.projects = projects or []
@@ -104,7 +106,7 @@ class ImageViewerDialog(QDialog):
         self.btn_zoom_out.clicked.connect(self.zoom_out)
         top.addWidget(self.btn_zoom_out)
         self.btn_full = QPushButton("全屏")
-        self.btn_full.setToolTip("无边框全屏（仅图片）；也可双击图片或按 F11 切换，Esc 退出全屏；↑/↓ 缩放")
+        self.btn_full.setToolTip("无边框全屏（仅图片）；也可双击图片或按 F11 切换，Esc 退出全屏；↑/↓ 缩放；NumLock 关时数字小键盘 8/4/6/2 平移图片")
         self.btn_full.clicked.connect(self.toggle_fullscreen)
         top.addWidget(self.btn_full)
         self.btn_sys = QPushButton("用系统看图器打开")
@@ -145,19 +147,19 @@ class ImageViewerDialog(QDialog):
         self.setFocusPolicy(Qt.StrongFocus)
         self._sc_prev = QShortcut(QKeySequence(Qt.Key_Left), self)
         self._sc_prev.setContext(Qt.WindowShortcut)
-        self._sc_prev.activated.connect(self.prev_image)
+        self._sc_prev.activated.connect(self._key_left)
         self._sc_next = QShortcut(QKeySequence(Qt.Key_Right), self)
         self._sc_next.setContext(Qt.WindowShortcut)
-        self._sc_next.activated.connect(self.next_image)
+        self._sc_next.activated.connect(self._key_right)
         self._sc_esc = QShortcut(QKeySequence(Qt.Key_Escape), self)
         self._sc_esc.setContext(Qt.WindowShortcut)
         self._sc_esc.activated.connect(self._esc)
         self._sc_up = QShortcut(QKeySequence(Qt.Key_Up), self)
         self._sc_up.setContext(Qt.WindowShortcut)
-        self._sc_up.activated.connect(self.zoom_in)
+        self._sc_up.activated.connect(self._key_up)
         self._sc_down = QShortcut(QKeySequence(Qt.Key_Down), self)
         self._sc_down.setContext(Qt.WindowShortcut)
-        self._sc_down.activated.connect(self.zoom_out)
+        self._sc_down.activated.connect(self._key_down)
         self._sc_f11 = QShortcut(QKeySequence(Qt.Key_F11), self)
         self._sc_f11.setContext(Qt.WindowShortcut)
         self._sc_f11.activated.connect(self.toggle_fullscreen)
@@ -171,19 +173,20 @@ class ImageViewerDialog(QDialog):
 
     def keyPressEvent(self, event):
         key = event.key()
+        numpad = bool(event.modifiers() & Qt.KeypadModifier)
         if key == Qt.Key_Left:
-            self.prev_image()
+            self._key_left(numpad)
         elif key == Qt.Key_Right:
-            self.next_image()
+            self._key_right(numpad)
         elif key == Qt.Key_Delete:
             if not event.isAutoRepeat():
                 self.delete_current()
         elif key == Qt.Key_Escape:
             self._esc()
         elif key == Qt.Key_Up:
-            self.zoom_in()
+            self._key_up(numpad)
         elif key == Qt.Key_Down:
-            self.zoom_out()
+            self._key_down(numpad)
         elif key in (Qt.Key_Plus, Qt.Key_Equal):
             self.zoom_in()
         elif key in (Qt.Key_Minus, Qt.Key_Underscore):
@@ -365,6 +368,52 @@ class ImageViewerDialog(QDialog):
             QMessageBox.warning(
                 self, "删除图片",
                 "图片已移走，但同名 JSON 未能移到回收站：\n%s\n\n之后可用图库页的“清理孤立JSON”处理。" % side)
+
+    def _is_numpad(self):
+        try:
+            return bool(QApplication.keyboardModifiers() & Qt.KeypadModifier)
+        except Exception:
+            return False
+
+    def pan_image(self, dx=0, dy=0):
+        h = self.scroll.horizontalScrollBar()
+        v = self.scroll.verticalScrollBar()
+        if dx:
+            h.setValue(h.value() + int(dx))
+        if dy:
+            v.setValue(v.value() + int(dy))
+
+    def _key_left(self, numpad=None):
+        if numpad is None:
+            numpad = self._is_numpad()
+        if numpad:
+            self.pan_image(-self.PAN_STEP, 0)
+        else:
+            self.prev_image()
+
+    def _key_right(self, numpad=None):
+        if numpad is None:
+            numpad = self._is_numpad()
+        if numpad:
+            self.pan_image(self.PAN_STEP, 0)
+        else:
+            self.next_image()
+
+    def _key_up(self, numpad=None):
+        if numpad is None:
+            numpad = self._is_numpad()
+        if numpad:
+            self.pan_image(0, -self.PAN_STEP)
+        else:
+            self.zoom_in()
+
+    def _key_down(self, numpad=None):
+        if numpad is None:
+            numpad = self._is_numpad()
+        if numpad:
+            self.pan_image(0, self.PAN_STEP)
+        else:
+            self.zoom_out()
 
     def _esc(self):
         if self._fullscreen:

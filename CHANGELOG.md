@@ -1,5 +1,18 @@
 # 更新记录
 
+## 看图器：数字小键盘 8/4/6/2 平移 + 6 个原神 LoRA 预览（2026-12-19 晚上）
+
+- 用户要求：
+  1. 给新装的 6 个原神 LoRA 补预览图（网上扒对应角色图）。
+  2. 看图器支持数字小键盘 8/4/6/2 当方向键移动图片，且要**受 NumLock 影响、与多数软件一致**：NumLock 关 → 小键盘当导航键平移；NumLock 开 → 这些数字键无动作。
+- 实现（`library_ui.ImageViewerDialog`）：
+  - 新增 `PAN_STEP=80`、`pan_image(dx,dy)`（滚动 `QScrollArea` 水平/垂直滚动条）、`_is_numpad()`（`QApplication.keyboardModifiers() & Qt.KeypadModifier`）。
+  - `←/→/↑/↓` 快捷键与 `keyPressEvent` 改为走 `_key_left/_key_right/_key_up/_key_down`：带 `KeypadModifier`（NumLock 关的小键盘方向键）→ 平移；不带（物理方向键）→ 原来的翻页/缩放；NumLock 开的小键盘 `8/4/6/2` 是数字键、未绑定 → 无动作。
+  - 按住小键盘键自动重复 → 连续平移。
+- 测试：`py_compile` 通过；离屏 `QTest`（2000×1500 图，滚动条 midpoint）：numpad8/2/4/6 平移 ±80、物理 ↑ 缩放 1.0→1.25、物理 → 翻页、NumLock 开时 numpad8（`Key_8+KeypadModifier`）完全不变；`批量生图.exe --smoke` 通过。
+- 预览：6 个 LoRA 各从 Civitai 对应模型版本取 `nsfwLevel=1` 图，转 450px 宽 webp 放 `LoRA预览/`，`LoRA预览.json` 加 6 条（现 21 条）。
+- 部署：重新打包 exe，C/E 同步；文档更新 README/使用说明/项目文档/功能大全/交接日志 §30。
+
 ## 修复：看图器全屏后模态卡死/透明空壳（2026-12-19 18:40）
 
 - 现象（用户反馈）：点“全屏”后像叠了一层透明窗口，主窗口点哪都“叮”一声（被模态挡住），批量生图关不掉，只能任务管理器结束进程。
