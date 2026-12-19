@@ -692,7 +692,7 @@ def search_images(db_path=None, prompt="", exact_prompt=False, lora_text="", exa
                 "is_upscale": bool(r["is_upscale"]),
                 "upscale": up_obj,
             })
-            if len(out) >= max(1, int(limit)):
+            if limit is not None and int(limit) > 0 and len(out) >= int(limit):
                 break
         return out
     finally:

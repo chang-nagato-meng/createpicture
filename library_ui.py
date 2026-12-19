@@ -105,7 +105,7 @@ class ImageViewerDialog(QDialog):
         self.btn_sys.clicked.connect(self.open_system)
         top.addWidget(self.btn_sys)
         self.btn_del = QPushButton("删除")
-        self.btn_del.setToolTip("删除当前图片（Delete 键）：移到回收站，连同同名 JSON；只删当前这一张")
+        self.btn_del.setToolTip("直接删除当前图片（Delete 键）：移到回收站，连同同名 JSON；只删当前这一张；不弹确认")
         self.btn_del.setStyleSheet("color: #d93025; font-weight: bold;")
         self.btn_del.clicked.connect(self.delete_current)
         top.addWidget(self.btn_del)
@@ -142,6 +142,10 @@ class ImageViewerDialog(QDialog):
         self._sc_esc.activated.connect(self.accept)
         self._sc_del = QShortcut(QKeySequence(Qt.Key_Delete), self)
         self._sc_del.setContext(Qt.WindowShortcut)
+        try:
+            self._sc_del.setAutoRepeat(False)
+        except Exception:
+            pass
         self._sc_del.activated.connect(self.delete_current)
 
     def keyPressEvent(self, event):
@@ -151,7 +155,8 @@ class ImageViewerDialog(QDialog):
         elif key == Qt.Key_Right:
             self.next_image()
         elif key == Qt.Key_Delete:
-            self.delete_current()
+            if not event.isAutoRepeat():
+                self.delete_current()
         elif key == Qt.Key_Escape:
             self.accept()
         elif key in (Qt.Key_Plus, Qt.Key_Equal):
@@ -299,20 +304,11 @@ class ImageViewerDialog(QDialog):
             self._show_current()
 
     def delete_current(self):
-        """Move the current image (+ its sidecar) to the Recycle Bin, then show the next one."""
+        """Immediately move the current image (+ sidecar) to the Recycle Bin, then show the next one."""
         if not self.paths or not (0 <= self.index < len(self.paths)):
             return
         p = self.paths[self.index]
         name = os.path.basename(p)
-        ret = QMessageBox.question(
-            self, "删除图片",
-            "把当前图片移到回收站？\n\n%s\n\n"
-            "· 同名 .json sidecar 会一起移走\n"
-            "· 只删当前这一张，不删除关联的原图/超分图\n"
-            "· 误删可从 Windows 回收站恢复" % name,
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if ret != QMessageBox.Yes:
-            return
         side = image_meta.sidecar_path(p)
         side_present = os.path.exists(side)
         try:
@@ -337,6 +333,7 @@ class ImageViewerDialog(QDialog):
             return
         self.index = min(old_index, len(self.paths) - 1)
         self._show_current()
+        self.lbl_info.setText("已移入回收站：%s（可从 Windows 回收站恢复）" % name)
         if side_failed:
             QMessageBox.warning(
                 self, "删除图片",
@@ -546,7 +543,7 @@ class ImageLookupDialog(QDialog):
 
         r4 = QHBoxLayout()
         self.btn_search = QPushButton("搜索")
-        self.btn_search.setToolTip("不填条件时列出最新 500 张；可填条件缩小范围并按时间排序")
+        self.btn_search.setToolTip("不填条件时列出全部图片；可填条件缩小范围并按时间排序")
         self.btn_search.clicked.connect(self.run_search)
         r4.addWidget(self.btn_search)
         self.btn_clear = QPushButton("清空条件")
@@ -580,19 +577,19 @@ class ImageLookupDialog(QDialog):
         self.lbl_results = QLabel("")
         lay.addWidget(self.lbl_results)
 
-        self.table = QTableWidget(0, 7)
-        self.table.setHorizontalHeaderLabels(["图片", "项目 / 人物", "Seed", "时间", "LoRA", "模型", "Prompt（摘要）"])
+        self.table = QTableWidget(0, 8)
+        self.table.setHorizontalHeaderLabels(["序号", "图片", "项目 / 人物", "Seed", "时间", "LoRA", "模型", "Prompt（摘要）"])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setAlternatingRowColors(True)
         self.table.setWordWrap(False)
         self.table.verticalHeader().setVisible(False)
-        # Fixed interactive widths: avoid ResizeToContents recalculating 500 rows on every fill.
-        for col, width in ((0, 210), (1, 190), (2, 105), (3, 140), (4, 240), (5, 210)):
+        # Fixed interactive widths: avoid ResizeToContents recalculating every row on each fill.
+        for col, width in ((0, 56), (1, 210), (2, 190), (3, 105), (4, 140), (5, 240), (6, 210)):
             self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.Interactive)
             self.table.setColumnWidth(col, width)
-        self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(7, QHeaderView.Stretch)
         self.table.setAcceptDrops(False)
         self.table.doubleClicked.connect(self._view_selected)
         lay.addWidget(self.table, 1)
@@ -855,7 +852,7 @@ class ImageLookupDialog(QDialog):
                 project=self._combo_value(self.cmb_project),
                 character=self._combo_value(self.cmb_char),
                 model=self._combo_value(self.cmb_model),
-                limit=500,
+                limit=0,
                 sort=sort_key or "mtime_desc",
             )
         except Exception as e:
@@ -882,11 +879,12 @@ class ImageLookupDialog(QDialog):
             except Exception:
                 mtime = 0
             time_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)) if mtime > 0 else "—"
-            vals = [r.get("filename", ""), pc, str(r.get("seed") if r.get("seed") is not None else "—"),
+            vals = [str(row + 1), r.get("filename", ""), pc,
+                    str(r.get("seed") if r.get("seed") is not None else "—"),
                     time_text, loras, r.get("model", ""), prompt]
             for col, val in enumerate(vals):
                 item = QTableWidgetItem(str(val))
-                if col == 0:
+                if col == 1:
                     item.setData(Qt.UserRole, r.get("path", ""))
                     item.setToolTip(r.get("path", ""))
                 else:
@@ -897,10 +895,10 @@ class ImageLookupDialog(QDialog):
         self._update_selection_actions()
         total = image_library.index_stats(self.db_path).get("total", 0)
         if has_criteria:
-            self.lbl_results.setText("找到 %d 张（索引图库 %d 张；最多显示 500 张）" % (len(results), total))
+            self.lbl_results.setText("找到 %d 张，全部显示（索引图库 %d 张；有超分版的原图已折叠）" % (len(results), total))
         else:
-            self.lbl_results.setText("共 %d 张，显示前 %d 张（索引图库 %d 张；可按条件缩小；已按当前排序）" % (
-                total, len(results), total))
+            self.lbl_results.setText("共 %d 张，全部显示（索引图库 %d 张；有超分版的原图已折叠；已按当前排序）" % (
+                len(results), total))
 
     def clear_search(self):
         self.ed_prompt.clear()
