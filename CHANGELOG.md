@@ -1,5 +1,14 @@
 # 更新记录
 
+## 双人项目多组“人物” + 修复重启丢失双人/启用状态（2026-12-19 下午）
+
+- **根因修复（重要）**：`load_base_config()` 重建项目时只保留了 `name` 和 `characters`，把项目级 `kind`/`multi` 以及角色 `enabled` 丢了；结果每次重启/保存后双人项目被降级成单人项目（[14] 丢失的真正原因），禁用角色也会被重置。现在用 `copy.deepcopy(pr)` 保留项目全部字段，角色显式保留 `enabled`，双人项目不再补默认单人角色。**不是旧窗口覆盖**；旧窗口靠自动备份兜底仍是另一层风险。
+- **双人项目多组人物**：`multi.groups[]`，每组独立保存 `scene / negative / left{name,prompt} / right{name,prompt} / count / split / global_strength / region_strength / mode / compose / enabled`；项目内共享 LoRA。旧版单组 `multi` 自动迁移成 `groups[0]`。
+- **UI**：双人编辑器顶部新增 `人物：` 下拉 + `＋ 人物` / `删除人物` / `跑`；切换人物只切换该组编辑内容；新组默认场景 `2girls, yuri, `、角色A/B、1 张、跑；删除至少保留一组（一次确认）；`清空提示词` 只清当前组。
+- **生成/队列**：`_multi_job_count` 累加启用且左右 prompt 齐全的组；`start_run` 遍历组生成 jobs，job key 为 `环境|项目|m<组序号>|k`；输出仍 `项目序号_左名×右名_序号.png`；sidecar 的 `multi` 带 `group_index/group_name`；队列行显示 `双人N组/M张`；队列/进度/停止/环境/断点复用。
+- **测试**：旧单组 multi 迁移；双人项目加两组→切换→独立保存→重启后两组仍在（`load_base_config` 修复验证）；禁用组后 job count 2→0/3；队列行 `双人2组/5张`；`start_run` 生成 5 jobs（2+3）；元数据 participants/group_index；删除组/最后组保护；C/E smoke。
+- **当前数据提示**：修复前当前 `配置.json` 的 [14] `plana+XX` 已被降级成单人；启动自动备份 `配置备份/配置_20261219_155448_182.json` 里仍保留 multi 版（1 组），需要可恢复；[14] 女同更早丢失的版本无自动备份（只有 sidecar，用户此前决定不恢复）。
+
 ## 单实例锁 + 配置自动备份 + 双人张数置顶（2026-12-19 下午）
 
 - **单实例锁**：`main()` 启动时用 `QLockFile`（系统临时目录 `createpicture_gui.lock`，C/E 盘共用）占用；已有新版窗口时，第二个启动直接提示“已经有一个批量生图在运行”，不打开。`--smoke` 也走锁。**旧版 exe 不认此锁**，仍可能覆盖配置；务必不要启动旧 exe。

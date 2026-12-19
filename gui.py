@@ -408,17 +408,31 @@ def load_base_config():
             if not isinstance(pr, dict):
                 continue
             pname = str(pr.get("name") or "项目")
+            is_multi = (str(pr.get("kind") or "").strip().lower() == "multi"
+                        or isinstance(pr.get("multi"), dict))
             characters = []
             for i, c in enumerate(pr.get("characters", []) or [], 1):
+                if not isinstance(c, dict):
+                    continue
                 characters.append({
                     "name": str(c.get("name") or ("人物%d" % i)),
                     "prompt": str(c.get("prompt") or ""),
                     "negative": str(c.get("negative") or ""),
                     "count": max(1, int(c.get("count") or 1)),
+                    "enabled": _char_enabled(c),
                 })
-            if not characters:
-                characters = [{"name": "人物1", "prompt": "", "negative": "", "count": 4}]
-            projects.append({"name": pname, "characters": characters})
+            if not characters and not is_multi:
+                characters = [{"name": "人物1", "prompt": "", "negative": "", "count": 4, "enabled": True}]
+            # IMPORTANT: preserve project-level fields (kind/multi/anything else).
+            # Rebuilding only {name, characters} silently downgraded multi projects and dropped enabled flags.
+            new_pr = copy.deepcopy(pr)
+            new_pr["name"] = pname
+            new_pr["characters"] = characters
+            if is_multi:
+                new_pr["kind"] = "multi"
+                if not isinstance(new_pr.get("multi"), dict):
+                    new_pr["multi"] = {"groups": [_new_multi_group()], "active": 0}
+            projects.append(new_pr)
     if not projects:
         chars = cfg.get("characters") or default_chars()
         for pj, ch in enumerate(chars, 1):
@@ -509,55 +523,126 @@ def _is_multi_project(proj):
     return str(proj.get("kind") or "").strip().lower() == "multi" or isinstance(proj.get("multi"), dict)
 
 
+MULTI_GROUP_KEYS = ("scene", "negative", "left", "right", "count", "split",
+                    "global_strength", "region_strength", "mode", "compose", "enabled")
+
+
+def _new_multi_group():
+    return {
+        "scene": "2girls, yuri, ",
+        "negative": MULTI_DEFAULT_NEGATIVE,
+        "left": {"name": "角色A", "prompt": ""},
+        "right": {"name": "角色B", "prompt": ""},
+        "count": 1,
+        "split": 0.5,
+        "global_strength": 0.8,
+        "region_strength": 1.0,
+        "mode": "merged",
+        "compose": "auto",
+        "enabled": True,
+    }
+
+
+def _normalize_multi_group(g):
+    """Normalize one two-person '人物' group (a pair of left/right prompts)."""
+    if not isinstance(g, dict):
+        g = {}
+    g.setdefault("scene", "2girls, yuri, ")
+    g.setdefault("negative", MULTI_DEFAULT_NEGATIVE)
+    for side, default_name in (("left", "角色A"), ("right", "角色B")):
+        sd = g.get(side)
+        if not isinstance(sd, dict):
+            sd = {}
+            g[side] = sd
+        sd.setdefault("name", default_name)
+        sd.setdefault("prompt", "")
+    try:
+        g["count"] = max(1, min(99, int(g.get("count", 1) or 1)))
+    except Exception:
+        g["count"] = 1
+    try:
+        g["split"] = max(0.2, min(0.8, float(g.get("split", 0.5))))
+    except Exception:
+        g["split"] = 0.5
+    try:
+        g["global_strength"] = max(0.0, min(2.0, float(g.get("global_strength", 0.8))))
+    except Exception:
+        g["global_strength"] = 0.8
+    try:
+        g["region_strength"] = max(0.0, min(2.0, float(g.get("region_strength", 1.0))))
+    except Exception:
+        g["region_strength"] = 1.0
+    if str(g.get("mode") or "").strip().lower() not in ("merged", "regional"):
+        g["mode"] = "merged"
+    else:
+        g["mode"] = str(g["mode"]).strip().lower()
+    if str(g.get("compose") or "").strip().lower() not in ("auto", "side", "stack"):
+        g["compose"] = "auto"
+    else:
+        g["compose"] = str(g["compose"]).strip().lower()
+    g["enabled"] = bool(g.get("enabled", True))
+    return g
+
+
+def _sync_multi_active(m):
+    """Mirror the active group into legacy top-level keys (older readers / compatibility)."""
+    try:
+        gi = max(0, min(int(m.get("active", 0) or 0), len(m.get("groups") or []) - 1))
+        m["active"] = gi
+        g = m["groups"][gi]
+        for k in MULTI_GROUP_KEYS:
+            m[k] = copy.deepcopy(g.get(k))
+    except Exception:
+        pass
+    return m
+
+
 def _multi_config(proj):
-    """Normalize a multi project's config dict in place; safe for legacy/missing fields."""
+    """Normalize a multi project in place: groups[] of pairs; migrates legacy single-set multi."""
     if not isinstance(proj, dict):
         return {}
     m = proj.get("multi")
     if not isinstance(m, dict):
         m = {}
         proj["multi"] = m
-    m.setdefault("scene", "2girls, yuri, ")
-    m.setdefault("negative", MULTI_DEFAULT_NEGATIVE)
-    for side, default_name in (("left", "角色A"), ("right", "角色B")):
-        sd = m.get(side)
-        if not isinstance(sd, dict):
-            sd = {}
-            m[side] = sd
-        sd.setdefault("name", default_name)
-        sd.setdefault("prompt", "")
+    groups = m.get("groups")
+    if not isinstance(groups, list) or not groups:
+        legacy = {}
+        for k in MULTI_GROUP_KEYS:
+            if k in m:
+                legacy[k] = copy.deepcopy(m[k])
+        groups = [legacy] if legacy else []
+    groups = [_normalize_multi_group(g) for g in groups]
+    if not groups:
+        groups = [_new_multi_group()]
+    m["groups"] = groups
     try:
-        m["count"] = max(1, min(99, int(m.get("count", 1) or 1)))
+        m["active"] = max(0, min(int(m.get("active", 0) or 0), len(groups) - 1))
     except Exception:
-        m["count"] = 1
-    try:
-        m["split"] = max(0.2, min(0.8, float(m.get("split", 0.5))))
-    except Exception:
-        m["split"] = 0.5
-    try:
-        m["global_strength"] = max(0.0, min(2.0, float(m.get("global_strength", 0.8))))
-    except Exception:
-        m["global_strength"] = 0.8
-    try:
-        m["region_strength"] = max(0.0, min(2.0, float(m.get("region_strength", 1.0))))
-    except Exception:
-        m["region_strength"] = 1.0
-    if str(m.get("mode") or "").strip().lower() not in ("merged", "regional"):
-        m["mode"] = "merged"
-    else:
-        m["mode"] = str(m["mode"]).strip().lower()
-    if str(m.get("compose") or "").strip().lower() not in ("auto", "side", "stack"):
-        m["compose"] = "auto"
-    else:
-        m["compose"] = str(m["compose"]).strip().lower()
-    return m
+        m["active"] = 0
+    return _sync_multi_active(m)
+
+
+def _multi_group_label(g, index):
+    left = str((g.get("left") or {}).get("name") or "角色A")
+    right = str((g.get("right") or {}).get("name") or "角色B")
+    return "人物%d：%s×%s%s" % (index + 1, left, right, "" if g.get("enabled", True) else "（不跑）")
 
 
 def _multi_job_count(proj):
     m = _multi_config(proj)
-    if not (str(m["left"].get("prompt") or "").strip() and str(m["right"].get("prompt") or "").strip()):
-        return 0
-    return max(1, int(m.get("count", 1) or 1))
+    total = 0
+    for g in m.get("groups") or []:
+        if not g.get("enabled", True):
+            continue
+        if not (str((g.get("left") or {}).get("prompt") or "").strip()
+                and str((g.get("right") or {}).get("prompt") or "").strip()):
+            continue
+        try:
+            total += max(1, int(g.get("count", 1) or 1))
+        except Exception:
+            total += 1
+    return total
 
 
 class PromptCard(QFrame):
@@ -1979,13 +2064,37 @@ class MainWindow(QMainWindow):
         lay.setSpacing(8)
 
         hint = QLabel(
-            "双人项目：左/右角色各自写提示词，共享场景与负面；上方 LoRA 按钮选共享 LoRA。"
-            "默认“合并提示词”= 场景+左+右合成一条全局 prompt（SFW 实测构图最稳）；"
+            "双人项目：一个项目可放多组“双人人物”；每组有独立的场景/左+右 prompt/张数/构图，"
+            "共享上方 LoRA。默认“合并提示词”= 场景+左+右合成一条全局 prompt（SFW 实测构图最稳）；"
             "“左右分区”是原生区域条件实验项，容易裁成特写，默认不推荐。"
             "Phase 1 不支持每角色独立 LoRA；三人以上不承诺；本项目可加入队列混跑。")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #555; background: #eef5ff; border: 1px solid #cfe3ff; border-radius: 6px; padding: 8px;")
         lay.addWidget(hint)
+
+        g_row = QHBoxLayout()
+        g_row.addWidget(QLabel("人物："))
+        self.multi_group = QComboBox()
+        self.multi_group.setMinimumWidth(210)
+        self.multi_group.setToolTip("当前双人项目里的“双人人物”组；切换会显示该组的场景/左右 prompt/张数/构图")
+        self.multi_group.currentIndexChanged.connect(self.on_multi_group_changed)
+        g_row.addWidget(self.multi_group)
+        self.btn_multi_add = QPushButton("＋ 人物")
+        self.btn_multi_add.setToolTip("在当前双人项目里新增一组双人人物（场景/左右 prompt/张数/构图独立；共享 LoRA）")
+        self.btn_multi_add.clicked.connect(self.add_multi_group)
+        g_row.addWidget(self.btn_multi_add)
+        self.btn_multi_del = QPushButton("删除人物")
+        self.btn_multi_del.setObjectName("small")
+        self.btn_multi_del.setToolTip("删除当前这一组双人人物（至少保留一组；项目与 LoRA 保留）")
+        self.btn_multi_del.clicked.connect(self.remove_multi_group)
+        g_row.addWidget(self.btn_multi_del)
+        self.chk_multi_run = ClickableCheckBox("跑")
+        self.chk_multi_run.setChecked(True)
+        self.chk_multi_run.setToolTip("勾选=这组双人人物参与生成/队列；取消后保留提示词但不生成")
+        self.chk_multi_run.toggled.connect(self.on_multi_run_toggled)
+        g_row.addWidget(self.chk_multi_run)
+        g_row.addStretch(1)
+        lay.addLayout(g_row)
 
         lay.addWidget(QLabel("共享场景 / 动作（全局，建议以 2girls, yuri, 互动动作 开头）："))
         self.multi_scene = QPlainTextEdit()
@@ -2075,7 +2184,8 @@ class MainWindow(QMainWindow):
         self.btn_multi_clear.clicked.connect(self.clear_multi_editor)
         opts.addWidget(self.btn_multi_clear)
         # Put layout/compose/count at the top so 张数 is always visible without scrolling.
-        lay.insertLayout(1, opts)
+        # Layout order: hint (0), 人物 group row (1), opts (2), scene, prompts, negative.
+        lay.insertLayout(2, opts)
         lay.addStretch(1)
 
         self.multi_scene.textChanged.connect(self.on_multi_changed)
@@ -2092,26 +2202,68 @@ class MainWindow(QMainWindow):
         scroll.setWidget(host)
         return scroll
 
-    def _load_multi_editor(self):
+    def _refresh_multi_group_combo(self):
+        try:
+            m = _multi_config(self.projects[self.pidx])
+            gi = max(0, min(int(m.get("active", 0) or 0), len(m["groups"]) - 1))
+            self.multi_group.blockSignals(True)
+            self.multi_group.clear()
+            for i, g in enumerate(m["groups"]):
+                self.multi_group.addItem(_multi_group_label(g, i), i)
+            self.multi_group.setCurrentIndex(gi)
+            self.multi_group.blockSignals(False)
+            m["active"] = gi
+            _sync_multi_active(m)
+        except Exception:
+            pass
+
+    def _load_multi_group(self, gi):
         m = _multi_config(self.projects[self.pidx])
+        groups = m.get("groups") or []
+        if not groups:
+            return
+        gi = max(0, min(int(gi or 0), len(groups) - 1))
+        m["active"] = gi
+        _sync_multi_active(m)
+        g = groups[gi]
         self._multi_loading = True
         try:
-            self.multi_scene.setPlainText(str(m.get("scene") or ""))
-            self.multi_negative.setPlainText(str(m.get("negative") or ""))
-            self.multi_left_name.setText(str((m.get("left") or {}).get("name") or "角色A"))
-            self.multi_right_name.setText(str((m.get("right") or {}).get("name") or "角色B"))
-            self.multi_left_prompt.setPlainText(str((m.get("left") or {}).get("prompt") or ""))
-            self.multi_right_prompt.setPlainText(str((m.get("right") or {}).get("prompt") or ""))
-            self.multi_count.setValue(int(m.get("count", 1) or 1))
-            self.multi_split.setValue(int(round(float(m.get("split", 0.5)) * 100)))
-            self.multi_global.setValue(float(m.get("global_strength", 0.8)))
-            mode = "regional" if str(m.get("mode") or "merged") == "regional" else "merged"
+            self.multi_scene.setPlainText(str(g.get("scene") or ""))
+            self.multi_negative.setPlainText(str(g.get("negative") or ""))
+            self.multi_left_name.setText(str((g.get("left") or {}).get("name") or "角色A"))
+            self.multi_right_name.setText(str((g.get("right") or {}).get("name") or "角色B"))
+            self.multi_left_prompt.setPlainText(str((g.get("left") or {}).get("prompt") or ""))
+            self.multi_right_prompt.setPlainText(str((g.get("right") or {}).get("prompt") or ""))
+            self.multi_count.setValue(int(g.get("count", 1) or 1))
+            self.multi_split.setValue(int(round(float(g.get("split", 0.5)) * 100)))
+            self.multi_global.setValue(float(g.get("global_strength", 0.8)))
+            mode = "regional" if str(g.get("mode") or "merged") == "regional" else "merged"
             self.multi_mode.setCurrentIndex(max(0, self.multi_mode.findData(mode)))
-            compose = str(m.get("compose") or "auto")
+            compose = str(g.get("compose") or "auto")
             self.multi_compose.setCurrentIndex(max(0, self.multi_compose.findData(compose)))
+            self.chk_multi_run.setChecked(bool(g.get("enabled", True)))
             self._update_multi_mode_ui()
+            self.multi_group.blockSignals(True)
+            if 0 <= gi < self.multi_group.count():
+                self.multi_group.setCurrentIndex(gi)
+            self.multi_group.blockSignals(False)
         finally:
             self._multi_loading = False
+
+    def _load_multi_editor(self):
+        m = _multi_config(self.projects[self.pidx])
+        gi = max(0, min(int(m.get("active", 0) or 0), len(m["groups"]) - 1))
+        self._multi_loading = True
+        try:
+            self.multi_group.blockSignals(True)
+            self.multi_group.clear()
+            for i, g in enumerate(m["groups"]):
+                self.multi_group.addItem(_multi_group_label(g, i), i)
+            self.multi_group.setCurrentIndex(gi)
+            self.multi_group.blockSignals(False)
+        finally:
+            self._multi_loading = False
+        self._load_multi_group(gi)
 
     def _update_multi_mode_ui(self):
         regional = (self.multi_mode.currentData() == "regional")
@@ -2122,25 +2274,43 @@ class MainWindow(QMainWindow):
             "仅“左右分区（实验）”模式有效" if not regional
             else "共享场景/动作的全局权重；左右角色区域固定 1.0。特征互串时可尝试 0.5–0.7；场景/互动不够可 0.9–1.1")
 
+    def _update_multi_group_label(self):
+        try:
+            m = _multi_config(self.projects[self.pidx])
+            gi = self.multi_group.currentIndex()
+            if 0 <= gi < len(m["groups"]) and gi < self.multi_group.count():
+                self.multi_group.blockSignals(True)
+                self.multi_group.setItemText(gi, _multi_group_label(m["groups"][gi], gi))
+                self.multi_group.blockSignals(False)
+        except Exception:
+            pass
+
     def _collect_multi_editor(self):
         m = _multi_config(self.projects[self.pidx])
-        m["scene"] = self.multi_scene.toPlainText().strip()
-        m["negative"] = self.multi_negative.toPlainText().strip()
-        left = m.get("left") or {}
-        right = m.get("right") or {}
+        groups = m["groups"]
+        gi = self.multi_group.currentIndex()
+        if not (0 <= gi < len(groups)):
+            gi = max(0, min(int(m.get("active", 0) or 0), len(groups) - 1))
+        g = groups[gi]
+        g["scene"] = self.multi_scene.toPlainText().strip()
+        g["negative"] = self.multi_negative.toPlainText().strip()
+        left = g.get("left") or {}
+        right = g.get("right") or {}
         left["name"] = self.multi_left_name.text().strip() or "角色A"
         right["name"] = self.multi_right_name.text().strip() or "角色B"
         left["prompt"] = self.multi_left_prompt.toPlainText().strip()
         right["prompt"] = self.multi_right_prompt.toPlainText().strip()
-        m["left"] = left
-        m["right"] = right
-        m["count"] = int(self.multi_count.value())
-        m["split"] = round(int(self.multi_split.value()) / 100.0, 2)
-        m["global_strength"] = round(float(self.multi_global.value()), 2)
-        m["region_strength"] = 1.0
-        m["mode"] = "regional" if self.multi_mode.currentData() == "regional" else "merged"
-        m["compose"] = str(self.multi_compose.currentData() or "auto")
-        return m
+        g["left"] = left
+        g["right"] = right
+        g["count"] = int(self.multi_count.value())
+        g["split"] = round(int(self.multi_split.value()) / 100.0, 2)
+        g["global_strength"] = round(float(self.multi_global.value()), 2)
+        g["region_strength"] = 1.0
+        g["mode"] = "regional" if self.multi_mode.currentData() == "regional" else "merged"
+        g["compose"] = str(self.multi_compose.currentData() or "auto")
+        g["enabled"] = bool(self.chk_multi_run.isChecked())
+        m["active"] = gi
+        return _sync_multi_active(m)
 
     def _save_multi_to_project(self):
         if not (0 <= self.pidx < len(self.projects)) or not _is_multi_project(self.projects[self.pidx]):
@@ -2151,6 +2321,7 @@ class MainWindow(QMainWindow):
         if getattr(self, "_multi_loading", False) or self._loading:
             return
         self._save_multi_to_project()
+        self._update_multi_group_label()
         if not getattr(self, "queue_running", False):
             self._update_queue_summary()
 
@@ -2158,6 +2329,14 @@ class MainWindow(QMainWindow):
         if getattr(self, "_multi_loading", False) or self._loading:
             return
         self._save_multi_to_project()
+        if not getattr(self, "queue_running", False):
+            self.refresh_queue_list()
+
+    def on_multi_run_toggled(self, *args):
+        if getattr(self, "_multi_loading", False) or self._loading:
+            return
+        self._save_multi_to_project()
+        self._update_multi_group_label()
         if not getattr(self, "queue_running", False):
             self.refresh_queue_list()
 
@@ -2169,23 +2348,80 @@ class MainWindow(QMainWindow):
         if not getattr(self, "queue_running", False):
             self._update_queue_summary()
 
+    def on_multi_group_changed(self, idx):
+        if getattr(self, "_multi_loading", False) or self._loading or idx < 0:
+            return
+        # Every field edit already saved into the current group; just switch active group.
+        m = _multi_config(self.projects[self.pidx])
+        if not (0 <= idx < len(m["groups"])):
+            return
+        m["active"] = int(idx)
+        _sync_multi_active(m)
+        self._load_multi_group(idx)
+        if not getattr(self, "queue_running", False):
+            self._update_queue_summary()
+
+    def add_multi_group(self):
+        if not (0 <= self.pidx < len(self.projects)) or not _is_multi_project(self.projects[self.pidx]):
+            return
+        self._save_multi_to_project()
+        m = _multi_config(self.projects[self.pidx])
+        m["groups"].append(_new_multi_group())
+        m["active"] = len(m["groups"]) - 1
+        _sync_multi_active(m)
+        self._load_multi_editor()
+        if not getattr(self, "queue_running", False):
+            self.refresh_queue_list()
+        self.save_config()
+        self.append_log("已新增双人人物：人物%d（左右 prompt/场景/张数独立；共享项目 LoRA）" % len(m["groups"]))
+
+    def remove_multi_group(self):
+        if not (0 <= self.pidx < len(self.projects)) or not _is_multi_project(self.projects[self.pidx]):
+            return
+        self._save_multi_to_project()
+        m = _multi_config(self.projects[self.pidx])
+        groups = m["groups"]
+        if len(groups) <= 1:
+            QMessageBox.information(self, "提示", "双人项目至少保留一组人物。")
+            return
+        gi = max(0, min(int(self.multi_group.currentIndex()), len(groups) - 1))
+        g = groups[gi]
+        label = _multi_group_label(g, gi)
+        ret = QMessageBox.question(
+            self, "删除双人人物",
+            "确定删除当前这组「%s」？\n\n只删除这组的左右 prompt/场景/张数/构图；项目、其他人物组和共享 LoRA 保留；已生成图片不删。" % label)
+        if ret != QMessageBox.Yes:
+            return
+        groups.pop(gi)
+        m["active"] = max(0, min(gi, len(groups) - 1))
+        _sync_multi_active(m)
+        self._load_multi_editor()
+        if not getattr(self, "queue_running", False):
+            self.refresh_queue_list()
+        self.save_config()
+        self.append_log("已删除双人人物：%s" % label)
+
     def clear_multi_editor(self):
         if not (0 <= self.pidx < len(self.projects)) or not _is_multi_project(self.projects[self.pidx]):
             return
-        ret = QMessageBox.question(self, "清空双人内容", "确定清空当前双人项目的场景/角色提示词？（项目与 LoRA 保留）")
+        m = _multi_config(self.projects[self.pidx])
+        gi = max(0, min(int(self.multi_group.currentIndex()), len(m["groups"]) - 1))
+        label = _multi_group_label(m["groups"][gi], gi)
+        ret = QMessageBox.question(self, "清空双人内容", "确定清空当前这组「%s」的场景/角色提示词？（人物组、项目与 LoRA 保留）" % label)
         if ret != QMessageBox.Yes:
             return
-        m = _multi_config(self.projects[self.pidx])
-        m["scene"] = "2girls, yuri, "
-        m["left"]["prompt"] = ""
-        m["right"]["prompt"] = ""
-        m["negative"] = MULTI_DEFAULT_NEGATIVE
-        m["count"] = 1
-        self._load_multi_editor()
+        g = m["groups"][gi]
+        g["scene"] = "2girls, yuri, "
+        g["left"]["prompt"] = ""
+        g["right"]["prompt"] = ""
+        g["negative"] = MULTI_DEFAULT_NEGATIVE
+        g["count"] = 1
+        _sync_multi_active(m)
+        self._load_multi_group(gi)
         self.save_config()
         if not getattr(self, "queue_running", False):
             self.refresh_queue_list()
-        self.append_log("已清空当前双人项目提示词")
+        self.append_log("已清空当前双人人物提示词：%s" % label)
 
     # ---------------- 人物与卡片 ----------------
     def refresh_combo(self):
@@ -2399,18 +2635,7 @@ class MainWindow(QMainWindow):
         self._store_current_project_lora()
         self.save_ui()
         proj = {"name": name, "kind": "multi", "characters": []}
-        proj["multi"] = {
-            "scene": "2girls, yuri, ",
-            "negative": MULTI_DEFAULT_NEGATIVE,
-            "left": {"name": "角色A", "prompt": ""},
-            "right": {"name": "角色B", "prompt": ""},
-            "count": 1,
-            "split": 0.5,
-            "global_strength": 0.8,
-            "region_strength": 1.0,
-            "mode": "merged",
-            "compose": "auto",
-        }
+        proj["multi"] = {"groups": [_new_multi_group()], "active": 0}
         self.projects.append(proj)
         self.pidx = len(self.projects) - 1
         self.cfg["project"] = self.pidx
@@ -2423,7 +2648,7 @@ class MainWindow(QMainWindow):
         self.refresh_queue_list()
         if self.roles_panel.isVisible():
             self.hide_roles_panel()
-        self.append_log("已新建双人项目：%s（默认合并提示词；可加入项目队列；分区为实验项）" % name)
+        self.append_log("已新建双人项目：%s（可在项目内 ＋人物 新建多组；默认合并提示词；可加入队列）" % name)
 
     def _confirm_delete_project(self, index):
         """Two-step confirmation for deleting a project (config only; images stay)."""
@@ -2843,7 +3068,11 @@ class MainWindow(QMainWindow):
             jobs = self._project_job_count(proj)
             lora = self._queue_lora_text(name)
             if _is_multi_project(proj):
-                text = "[%02d] %s  ·  双人/%d张  ·  LoRA: %s" % (idx + 1, name, jobs, lora)
+                try:
+                    ng = len(_multi_config(proj).get("groups") or [])
+                except Exception:
+                    ng = 0
+                text = "[%02d] %s  ·  双人%d组/%d张  ·  LoRA: %s" % (idx + 1, name, ng, jobs, lora)
             else:
                 active = sum(1 for c in proj.get("characters", [])
                              if _char_enabled(c) and (c.get("prompt") or "").strip())
@@ -3083,31 +3312,41 @@ class MainWindow(QMainWindow):
         is_multi = _is_multi_project(proj)
         if is_multi:
             m = _multi_config(proj)
-            left = m.get("left") or {}
-            right = m.get("right") or {}
-            lp = str(left.get("prompt") or "").strip()
-            rp = str(right.get("prompt") or "").strip()
-            if not lp or not rp:
+            groups = m.get("groups") or []
+            for gi, g in enumerate(groups, 1):
+                if not g.get("enabled", True):
+                    continue
+                left = g.get("left") or {}
+                right = g.get("right") or {}
+                lp = str(left.get("prompt") or "").strip()
+                rp = str(right.get("prompt") or "").strip()
+                if not lp or not rp:
+                    continue
+                cnt = max(1, min(99, int(g.get("count", 1) or 1)))
+                neg = str(g.get("negative") or "").strip() or str(cfg.get("negative") or "")
+                lname = str(left.get("name") or "角色A").strip() or "角色A"
+                rname = str(right.get("name") or "角色B").strip() or "角色B"
+                charname = "%s×%s" % (lname, rname)
+                scene = str(g.get("scene") or "").strip()
+                full_prompt = ", ".join(p for p in (scene, lp, rp) if p)
+                snap = copy.deepcopy(g)
+                snap["group_index"] = gi
+                snap["group_name"] = charname
+                for k in range(1, cnt + 1):
+                    jobs.append({
+                        "key": "%s|%s|m%d|%d" % (prof.get("name", ""), pname, gi, k),
+                        "char": pname, "pi": gi, "k": k, "count": cnt,
+                        "charname": charname,
+                        "prompt": full_prompt, "negative": neg,
+                        "prefix": "%s_multi_%02d" % (auto_gen.safe_name(pname), gi),
+                        "multi": snap,
+                    })
+            if not jobs:
                 QMessageBox.warning(
                     self, "双人项目",
-                    "双人项目需要同时填写“左角色”和“右角色”的正面提示词；共享场景可以只写 2girls, yuri, 互动。")
+                    "没有可生成的双人人物：请至少给一组勾选“跑”的人物填写左角色和右角色正面提示词；"
+                    "共享场景可以只写 2girls, yuri, 互动。")
                 return False
-            cnt = max(1, min(99, int(m.get("count", 1) or 1)))
-            neg = str(m.get("negative") or "").strip() or str(cfg.get("negative") or "")
-            lname = str(left.get("name") or "角色A").strip() or "角色A"
-            rname = str(right.get("name") or "角色B").strip() or "角色B"
-            charname = "%s×%s" % (lname, rname)
-            scene = str(m.get("scene") or "").strip()
-            full_prompt = ", ".join(p for p in (scene, lp, rp) if p)
-            for k in range(1, cnt + 1):
-                jobs.append({
-                    "key": "%s|%s|multi|%d" % (prof.get("name", ""), pname, k),
-                    "char": pname, "pi": 0, "k": k, "count": cnt,
-                    "charname": charname,
-                    "prompt": full_prompt, "negative": neg,
-                    "prefix": "%s_multi" % auto_gen.safe_name(pname),
-                    "multi": copy.deepcopy(m),
-                })
         else:
             for i, ch in enumerate(proj["characters"], 1):
                 if not _char_enabled(ch):
@@ -3189,14 +3428,23 @@ class MainWindow(QMainWindow):
         self.append_log("出图目录：%s" % target_out)
         if is_multi:
             mlog = _multi_config(proj)
-            mode_txt = "左右分区（实验）" if str(mlog.get("mode") or "merged") == "regional" else "合并提示词"
-            compose_txt = {"side": "左右并排", "stack": "上下叠放"}.get(str(mlog.get("compose") or "auto"), "自动")
-            self.append_log("双人：左 %s / 右 %s；布局 %s；构图 %s；左区 %d%%；场景权重 %.2f；共享 LoRA" % (
-                (mlog.get("left") or {}).get("name") or "角色A",
-                (mlog.get("right") or {}).get("name") or "角色B",
-                mode_txt, compose_txt,
-                int(round(float(mlog.get("split", 0.5)) * 100)),
-                float(mlog.get("global_strength", 0.8))))
+            for gi, g in enumerate(mlog.get("groups") or [], 1):
+                if not g.get("enabled", True):
+                    continue
+                if not (str((g.get("left") or {}).get("prompt") or "").strip()
+                        and str((g.get("right") or {}).get("prompt") or "").strip()):
+                    continue
+                mode_txt = "左右分区（实验）" if str(g.get("mode") or "merged") == "regional" else "合并提示词"
+                compose_txt = {"side": "左右并排", "stack": "上下叠放"}.get(str(g.get("compose") or "auto"), "自动")
+                self.append_log("双人人物%d：左 %s / 右 %s；布局 %s；构图 %s；左区 %d%%；场景权重 %.2f；张数 %d" % (
+                    gi,
+                    (g.get("left") or {}).get("name") or "角色A",
+                    (g.get("right") or {}).get("name") or "角色B",
+                    mode_txt, compose_txt,
+                    int(round(float(g.get("split", 0.5)) * 100)),
+                    float(g.get("global_strength", 0.8)),
+                    int(g.get("count", 1) or 1)))
+            self.append_log("共享 LoRA 按项目记忆；双人人物组共用")
         if loras_sel:
             self.append_log("LoRA：%s" % "、".join("%s ×%.2f" % (l["name"], l["strength"]) for l in loras_sel))
 
