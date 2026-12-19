@@ -1,5 +1,16 @@
 # 更新记录
 
+## 内置看图器：无边框全屏 + ↑/↓ 缩放（2026-12-19 傍晚）
+
+- 用户要求：内置看图器加“类似 Windows 看图器”的无边框、仅图片全屏模式；按 Esc 退出；放大/缩小分别绑定键盘上箭头/下箭头。
+- 实现（`library_ui.ImageViewerDialog`）：
+  - 新增 `enter_fullscreen()/exit_fullscreen()/toggle_fullscreen()`：进入时保存 WindowFlags/geometry/margins，隐藏顶部按钮与底部信息栏（`_chrome`）、边距归零，`Qt.FramelessWindowHint + showFullScreen()`；退出恢复原窗口。
+  - 进入方式：顶部新增“全屏”按钮、双击图片、`F11`；`Esc` 在全屏时只退出全屏，窗口模式下仍关闭看图器（`_esc()` 分派）。
+  - 键盘缩放：窗口级 `QShortcut` + `keyPressEvent` 绑定 `↑`=放大、`↓`=缩小（与原有 `+/-`、`Ctrl+滚轮` 并存）；`←/→` 翻页、`Delete` 直删、`0/1` 保留。
+  - 双击由 `image_label.installEventFilter(self)` + `eventFilter` 处理。
+- 测试：`py_compile` 通过；离屏 smoke（临时 PNG）：fit×zoom 正常、快捷键对象存在、进全屏后 `_fullscreen=True` 且带 `FramelessWindowHint`、按钮/信息栏隐藏；`Esc` 退出后恢复且不关闭；窗口模式 `Esc` 正常关闭；`批量生图.exe --smoke` 通过。
+- 文档：README / 使用说明 / 项目文档 / 功能大全 / 交接日志 §27 同步；已重新打包部署（旧 exe 备份为 `批量生图_old_20261219_27.exe`）。
+
 ## 分辨率筛选修正：超分图按实际尺寸归类（2026-12-19 傍晚）
 
 - 用户反馈菜单只有 1568×672 / 1720×720 / 1568×720，没有超分后的分辨率。原因：`params_json` 仍存**生成尺寸**，超分图的实际尺寸在 `upscale_json.scale`（`2**rounds`）；第一版筛选直接读 `params_json`，所以把超分图误归到原图尺寸。

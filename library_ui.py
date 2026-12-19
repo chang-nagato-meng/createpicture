@@ -11,7 +11,7 @@ if _APP_DIR not in sys.path:
 import image_meta
 import image_library
 
-from PySide6.QtCore import Qt, QUrl, Signal, QTimer, QFile
+from PySide6.QtCore import Qt, QUrl, Signal, QTimer, QFile, QEvent
 from PySide6.QtGui import QDesktopServices, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
@@ -70,6 +70,7 @@ class ImageViewerDialog(QDialog):
         self.zoom = 1.0
         self._display_scale = 1.0
         self.deleted_paths = []
+        self._fullscreen = False
         self.setWindowTitle("看图")
         self.resize(1280, 850)
         self.setWindowFlags(self.windowFlags() | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint)
@@ -78,6 +79,7 @@ class ImageViewerDialog(QDialog):
             "QDialog { background: #111; } QLabel { color: #ddd; } "
             "QPushButton { padding: 5px 12px; }")
         root = QVBoxLayout(self)
+        self._root = root
         root.setContentsMargins(10, 10, 10, 10)
         top = QHBoxLayout()
         self.btn_prev = QPushButton("← 上一张")
@@ -101,6 +103,10 @@ class ImageViewerDialog(QDialog):
         self.btn_zoom_out = QPushButton("缩小 -")
         self.btn_zoom_out.clicked.connect(self.zoom_out)
         top.addWidget(self.btn_zoom_out)
+        self.btn_full = QPushButton("全屏")
+        self.btn_full.setToolTip("无边框全屏（仅图片）；也可双击图片或按 F11 切换，Esc 退出全屏；↑/↓ 缩放")
+        self.btn_full.clicked.connect(self.toggle_fullscreen)
+        top.addWidget(self.btn_full)
         self.btn_sys = QPushButton("用系统看图器打开")
         self.btn_sys.clicked.connect(self.open_system)
         top.addWidget(self.btn_sys)
@@ -123,10 +129,16 @@ class ImageViewerDialog(QDialog):
         self.image_label.setAlignment(Qt.AlignCenter)
         self.image_label.setStyleSheet("background: #000;")
         self.scroll.setWidget(self.image_label)
+        self.image_label.installEventFilter(self)
         root.addWidget(self.scroll, 1)
         self.lbl_info = QLabel("")
         self.lbl_info.setWordWrap(True)
         root.addWidget(self.lbl_info)
+        self._chrome = [
+            self.btn_prev, self.btn_next, self.lbl_pos, self.btn_fit, self.btn_actual,
+            self.btn_zoom_in, self.btn_zoom_out, self.btn_full, self.btn_sys,
+            self.btn_del, self.btn_close, self.lbl_info,
+        ]
         self._show_current()
 
         # Window-level shortcuts so Left/Right work even when a button or the scroll area has focus.
@@ -139,7 +151,16 @@ class ImageViewerDialog(QDialog):
         self._sc_next.activated.connect(self.next_image)
         self._sc_esc = QShortcut(QKeySequence(Qt.Key_Escape), self)
         self._sc_esc.setContext(Qt.WindowShortcut)
-        self._sc_esc.activated.connect(self.accept)
+        self._sc_esc.activated.connect(self._esc)
+        self._sc_up = QShortcut(QKeySequence(Qt.Key_Up), self)
+        self._sc_up.setContext(Qt.WindowShortcut)
+        self._sc_up.activated.connect(self.zoom_in)
+        self._sc_down = QShortcut(QKeySequence(Qt.Key_Down), self)
+        self._sc_down.setContext(Qt.WindowShortcut)
+        self._sc_down.activated.connect(self.zoom_out)
+        self._sc_f11 = QShortcut(QKeySequence(Qt.Key_F11), self)
+        self._sc_f11.setContext(Qt.WindowShortcut)
+        self._sc_f11.activated.connect(self.toggle_fullscreen)
         self._sc_del = QShortcut(QKeySequence(Qt.Key_Delete), self)
         self._sc_del.setContext(Qt.WindowShortcut)
         try:
@@ -158,7 +179,11 @@ class ImageViewerDialog(QDialog):
             if not event.isAutoRepeat():
                 self.delete_current()
         elif key == Qt.Key_Escape:
-            self.accept()
+            self._esc()
+        elif key == Qt.Key_Up:
+            self.zoom_in()
+        elif key == Qt.Key_Down:
+            self.zoom_out()
         elif key in (Qt.Key_Plus, Qt.Key_Equal):
             self.zoom_in()
         elif key in (Qt.Key_Minus, Qt.Key_Underscore):
@@ -167,6 +192,8 @@ class ImageViewerDialog(QDialog):
             self.actual_size()
         elif key == Qt.Key_0:
             self.fit_to_window()
+        elif key == Qt.Key_F11:
+            self.toggle_fullscreen()
         else:
             super().keyPressEvent(event)
 
@@ -338,6 +365,51 @@ class ImageViewerDialog(QDialog):
             QMessageBox.warning(
                 self, "删除图片",
                 "图片已移走，但同名 JSON 未能移到回收站：\n%s\n\n之后可用图库页的“清理孤立JSON”处理。" % side)
+
+    def _esc(self):
+        if self._fullscreen:
+            self.exit_fullscreen()
+        else:
+            self.accept()
+
+    def toggle_fullscreen(self):
+        if self._fullscreen:
+            self.exit_fullscreen()
+        else:
+            self.enter_fullscreen()
+
+    def enter_fullscreen(self):
+        if self._fullscreen:
+            return
+        self._fullscreen = True
+        self._saved_flags = self.windowFlags()
+        self._saved_geom = self.geometry()
+        self._saved_margins = self._root.contentsMargins()
+        for w in self._chrome:
+            w.hide()
+        self._root.setContentsMargins(0, 0, 0, 0)
+        self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint)
+        self.showFullScreen()
+        self._rescale()
+
+    def exit_fullscreen(self):
+        if not self._fullscreen:
+            return
+        self._fullscreen = False
+        self.setWindowFlags(self._saved_flags)
+        self.showNormal()
+        self.setGeometry(self._saved_geom)
+        m = self._saved_margins
+        self._root.setContentsMargins(m.left(), m.top(), m.right(), m.bottom())
+        for w in self._chrome:
+            w.show()
+        self._rescale()
+
+    def eventFilter(self, obj, event):
+        if obj is self.image_label and event.type() == QEvent.MouseButtonDblClick:
+            self.toggle_fullscreen()
+            return True
+        return super().eventFilter(obj, event)
 
     def open_system(self):
         if self.paths and 0 <= self.index < len(self.paths):
