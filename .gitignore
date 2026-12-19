@@ -19,6 +19,7 @@ __pycache__/
 生图统计.json
 图库索引.sqlite*
 项目别名.json
+图片收藏.json
 batch_gen.py
 batch_gen.py.bak*
 

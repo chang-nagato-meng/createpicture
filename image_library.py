@@ -17,6 +17,189 @@ import image_meta
 DEFAULT_DB_PATH = os.path.join(_APP_DIR, "图库索引.sqlite")
 DEFAULT_CONFIG_PATH = os.path.join(_APP_DIR, "配置.json")
 DEFAULT_ALIAS_PATH = os.path.join(_APP_DIR, "项目别名.json")
+FAVORITES_PATH = os.path.join(_APP_DIR, "图片收藏.json")
+
+
+def _fav_norm(path):
+    try:
+        return os.path.normcase(os.path.abspath(str(path)))
+    except Exception:
+        return ""
+
+
+def favorite_key(path):
+    """Normalized key used to compare favorite paths."""
+    return _fav_norm(path)
+
+
+def load_favorites():
+    """Load favorite image paths (saved originals; see toggle_favorite)."""
+    try:
+        with open(FAVORITES_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    if isinstance(data, dict):
+        data = data.get("items") or data.get("favorites") or []
+    out = []
+    if isinstance(data, list):
+        for it in data:
+            if isinstance(it, dict):
+                p = str(it.get("path") or "").strip()
+            else:
+                p = str(it or "").strip()
+            if p:
+                out.append(p)
+    return out
+
+
+def save_favorites(paths):
+    try:
+        items = []
+        for p in (paths or []):
+            p = str(p or "").strip()
+            if p:
+                items.append({"path": p})
+        tmp = FAVORITES_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"items": items}, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, FAVORITES_PATH)
+    except Exception:
+        pass
+
+
+def _favorite_root(path):
+    """Follow derived_from sidecars back to the original (one-picture identity)."""
+    cur = os.path.abspath(str(path))
+    seen = set()
+    while cur and os.path.normcase(cur) not in seen:
+        seen.add(os.path.normcase(cur))
+        d = ""
+        try:
+            meta = image_meta.read_image_meta(cur)
+            d = str(meta.get("derived_from") or "")
+        except Exception:
+            d = ""
+        if not d:
+            break
+        d = os.path.abspath(d)
+        if not os.path.exists(d):
+            break
+        cur = d
+    return cur
+
+
+def _favorite_upscale_map(db_path=None):
+    """derived_from (normalized) -> upscaled path (newest wins), for favorite grouping."""
+    db_path = db_path or DEFAULT_DB_PATH
+    up_map = {}
+    if not os.path.exists(db_path):
+        return up_map
+    con = _connect(db_path)
+    try:
+        ensure_schema(con)
+        for r in con.execute(
+                "SELECT derived_from, path FROM images WHERE derived_from IS NOT NULL "
+                "AND derived_from <> '' ORDER BY mtime DESC, id DESC"):
+            dfrom = r["derived_from"]
+            pth = r["path"]
+            if not dfrom or not pth:
+                continue
+            key = _fav_norm(dfrom)
+            if key not in up_map:
+                up_map[key] = pth
+    except Exception:
+        up_map = {}
+    finally:
+        con.close()
+    return up_map
+
+
+def _favorite_group_keys(path, up_map):
+    """A saved favorite + all its upscaled descendants (chain), normalized."""
+    keys = {_fav_norm(path)}
+    cur = path
+    seen = set()
+    while True:
+        k = _fav_norm(cur)
+        if k in seen:
+            break
+        seen.add(k)
+        nxt = up_map.get(k)
+        if not nxt:
+            break
+        keys.add(_fav_norm(nxt))
+        cur = nxt
+    return keys
+
+
+def favorite_match_paths(paths=None, db_path=None):
+    """Normalized keys considered favorited for display/filtering (saved + upscale chain)."""
+    favs = list(paths if paths is not None else load_favorites())
+    up_map = _favorite_upscale_map(db_path)
+    out = set()
+    for p in favs:
+        out |= _favorite_group_keys(p, up_map)
+    return out
+
+
+def is_favorite(path, db_path=None):
+    key = _fav_norm(path)
+    if not key:
+        return False
+    up_map = _favorite_upscale_map(db_path)
+    return any(key in _favorite_group_keys(p, up_map) for p in load_favorites())
+
+
+def toggle_favorite(path, db_path=None):
+    """Toggle favorite for the picture shown at path. Returns True when it is now favorited.
+
+    Favorites are stored by the picture's original path when available, so an original
+    and its upscaled derivatives count as the same picture.
+    """
+    key = _fav_norm(path)
+    if not key:
+        return False
+    favs = load_favorites()
+    up_map = _favorite_upscale_map(db_path)
+    keep = []
+    hit = False
+    for p in favs:
+        if key in _favorite_group_keys(p, up_map):
+            hit = True
+        else:
+            keep.append(p)
+    if hit:
+        save_favorites(keep)
+        return False
+    root = _favorite_root(path)
+    if _fav_norm(root) not in {_fav_norm(x) for x in keep}:
+        keep.append(root)
+    save_favorites(keep)
+    return True
+
+
+def remove_favorite(path, db_path=None):
+    """Called after a file is deleted: drop favorites whose whole picture group is gone.
+
+    An original and its upscaled derivatives count as one picture, so deleting only one
+    member keeps the favorite while another member still exists.
+    """
+    key = _fav_norm(path)
+    if not key:
+        return
+    favs = load_favorites()
+    up_map = _favorite_upscale_map(db_path)
+    keep = []
+    for p in favs:
+        keys = _favorite_group_keys(p, up_map)
+        if key not in keys:
+            keep.append(p)
+            continue
+        if any(os.path.exists(k) for k in keys):
+            keep.append(p)
+    if len(keep) != len(favs):
+        save_favorites(keep)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS images (

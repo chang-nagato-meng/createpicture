@@ -72,6 +72,7 @@ class ImageViewerDialog(QDialog):
         self.zoom = 1.0
         self._display_scale = 1.0
         self.deleted_paths = []
+        self.favorites_changed = False
         self._fullscreen = False
         self.setWindowTitle("看图")
         self.resize(1280, 850)
@@ -109,6 +110,10 @@ class ImageViewerDialog(QDialog):
         self.btn_full.setToolTip("无边框全屏（仅图片）；也可双击图片或按 F11 切换，Esc 退出全屏；↑/↓ 缩放；NumLock 关时数字小键盘 8/4/6/2 平移图片")
         self.btn_full.clicked.connect(self.toggle_fullscreen)
         top.addWidget(self.btn_full)
+        self.btn_fav = QPushButton("☆ 收藏")
+        self.btn_fav.setToolTip("收藏/取消收藏当前图片（小键盘 5，NumLock 关）")
+        self.btn_fav.clicked.connect(self.toggle_favorite)
+        top.addWidget(self.btn_fav)
         self.btn_sys = QPushButton("用系统看图器打开")
         self.btn_sys.clicked.connect(self.open_system)
         top.addWidget(self.btn_sys)
@@ -138,9 +143,17 @@ class ImageViewerDialog(QDialog):
         root.addWidget(self.lbl_info)
         self._chrome = [
             self.btn_prev, self.btn_next, self.lbl_pos, self.btn_fit, self.btn_actual,
-            self.btn_zoom_in, self.btn_zoom_out, self.btn_full, self.btn_sys,
+            self.btn_zoom_in, self.btn_zoom_out, self.btn_full, self.btn_fav, self.btn_sys,
             self.btn_del, self.btn_close, self.lbl_info,
         ]
+        self._toast = QLabel("", self)
+        self._toast.setStyleSheet("background-color: rgba(20,20,20,210); color: #fff; padding: 5px 12px; border-radius: 8px;")
+        self._toast.setAlignment(Qt.AlignCenter)
+        self._toast.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._toast.hide()
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._toast.hide)
         self._show_current()
 
         # Window-level shortcuts so Left/Right work even when a button or the scroll area has focus.
@@ -163,6 +176,9 @@ class ImageViewerDialog(QDialog):
         self._sc_f11 = QShortcut(QKeySequence(Qt.Key_F11), self)
         self._sc_f11.setContext(Qt.WindowShortcut)
         self._sc_f11.activated.connect(self.toggle_fullscreen)
+        self._sc_fav = QShortcut(QKeySequence(Qt.Key_Clear), self)
+        self._sc_fav.setContext(Qt.WindowShortcut)
+        self._sc_fav.activated.connect(self.toggle_favorite)
         self._sc_del = QShortcut(QKeySequence(Qt.Key_Delete), self)
         self._sc_del.setContext(Qt.WindowShortcut)
         try:
@@ -197,6 +213,8 @@ class ImageViewerDialog(QDialog):
             self.fit_to_window()
         elif key == Qt.Key_F11:
             self.toggle_fullscreen()
+        elif key == Qt.Key_Clear:
+            self.toggle_favorite()
         else:
             super().keyPressEvent(event)
 
@@ -262,6 +280,7 @@ class ImageViewerDialog(QDialog):
             self.btn_zoom_in.setEnabled(False)
             self.btn_zoom_out.setEnabled(False)
             self.btn_del.setEnabled(False)
+            self.btn_fav.setEnabled(False)
             return
         p = self.paths[self.index]
         self.btn_del.setEnabled(True)
@@ -269,6 +288,8 @@ class ImageViewerDialog(QDialog):
         self.btn_prev.setEnabled(self.index > 0)
         self.btn_next.setEnabled(self.index < len(self.paths) - 1)
         self.btn_sys.setEnabled(True)
+        self.btn_fav.setEnabled(True)
+        self._update_fav_ui()
         try:
             meta = image_meta.read_image_meta(p, self.projects)
             meta = image_library.apply_project_aliases(meta, self.projects)
@@ -356,6 +377,10 @@ class ImageViewerDialog(QDialog):
             except Exception:
                 side_failed = True
         self.deleted_paths.append(p)
+        try:
+            image_library.remove_favorite(p)
+        except Exception:
+            pass
         old_index = self.index
         self.paths.pop(old_index)
         if not self.paths:
@@ -368,6 +393,40 @@ class ImageViewerDialog(QDialog):
             QMessageBox.warning(
                 self, "删除图片",
                 "图片已移走，但同名 JSON 未能移到回收站：\n%s\n\n之后可用图库页的“清理孤立JSON”处理。" % side)
+
+    def _update_fav_ui(self, state=None):
+        try:
+            if state is None:
+                state = bool(self.paths) and image_library.is_favorite(self.paths[self.index])
+        except Exception:
+            state = False
+        self.btn_fav.setText("★ 已收藏" if state else "☆ 收藏")
+        self.btn_fav.setStyleSheet("color: #b8860b; font-weight: bold;" if state else "")
+
+    def _show_toast(self, text):
+        try:
+            self._toast.setText(text)
+            self._toast.adjustSize()
+            y = self.scroll.geometry().top() + 12
+            self._toast.move(max(0, (self.width() - self._toast.width()) // 2), y)
+            self._toast.show()
+            self._toast.raise_()
+            self._toast_timer.start(1200)
+        except Exception:
+            pass
+
+    def toggle_favorite(self):
+        if not self.paths or not (0 <= self.index < len(self.paths)):
+            return
+        p = self.paths[self.index]
+        try:
+            now = image_library.toggle_favorite(p)
+        except Exception as e:
+            self.lbl_info.setText("收藏操作失败：%s" % e)
+            return
+        self.favorites_changed = True
+        self._update_fav_ui(now)
+        self._show_toast(("★ 已收藏：" if now else "☆ 已取消收藏：") + os.path.basename(p))
 
     def _is_numpad(self):
         try:
@@ -680,6 +739,11 @@ class ImageLookupDialog(QDialog):
             "点击弹出索引里出现过的分辨率列表；选“任意分辨率”清除。")
         self.btn_resolution.clicked.connect(self._show_resolution_menu)
         r3.addWidget(self.btn_resolution)
+        r3.addSpacing(8)
+        self.chk_fav = QCheckBox("仅收藏")
+        self.chk_fav.setToolTip("只显示已收藏的图片（在看图器里点“收藏”或按小键盘 5，NumLock 关）")
+        self.chk_fav.toggled.connect(lambda *_: self.run_search())
+        r3.addWidget(self.chk_fav)
         r3.addStretch(1)
         lay.addLayout(r3)
 
@@ -933,6 +997,8 @@ class ImageLookupDialog(QDialog):
             return True
         if getattr(self, "_resolution_filter", None):
             return True
+        if getattr(self, "chk_fav", None) is not None and self.chk_fav.isChecked():
+            return True
         return bool(self._combo_value(self.cmb_project) or self._combo_value(self.cmb_char)
                     or self._combo_value(self.cmb_model))
 
@@ -1066,6 +1132,14 @@ class ImageLookupDialog(QDialog):
         except Exception as e:
             QMessageBox.warning(self, "搜索失败", str(e))
             return
+        try:
+            fav_keys = image_library.favorite_match_paths()
+        except Exception:
+            fav_keys = set()
+        only_fav = (getattr(self, "chk_fav", None) is not None and self.chk_fav.isChecked())
+        if only_fav:
+            results = [r for r in results
+                       if image_library.favorite_key(r.get("path")) in fav_keys]
         self.results = results
         self.table.setUpdatesEnabled(False)
         self.table.clearSelection()
@@ -1087,7 +1161,10 @@ class ImageLookupDialog(QDialog):
             except Exception:
                 mtime = 0
             time_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)) if mtime > 0 else "—"
-            vals = [str(row + 1), r.get("filename", ""), pc,
+            fname = r.get("filename", "")
+            if image_library.favorite_key(r.get("path")) in fav_keys:
+                fname = "★ " + fname
+            vals = [str(row + 1), fname, pc,
                     str(r.get("seed") if r.get("seed") is not None else "—"),
                     time_text, loras, r.get("model", ""), prompt]
             for col, val in enumerate(vals):
@@ -1102,11 +1179,13 @@ class ImageLookupDialog(QDialog):
         self.table.clearSelection()
         self._update_selection_actions()
         total = image_library.index_stats(self.db_path).get("total", 0)
+        only_fav_txt = "（仅收藏）" if only_fav else ""
         if has_criteria:
-            self.lbl_results.setText("找到 %d 张，全部显示（索引图库 %d 张；有超分版的原图已折叠）" % (len(results), total))
+            self.lbl_results.setText("找到 %d 张%s，全部显示（索引图库 %d 张；有超分版的原图已折叠）" % (
+                len(results), only_fav_txt, total))
         else:
-            self.lbl_results.setText("共 %d 张，全部显示（索引图库 %d 张；有超分版的原图已折叠；已按当前排序）" % (
-                len(results), total))
+            self.lbl_results.setText("共 %d 张%s，全部显示（索引图库 %d 张；有超分版的原图已折叠；已按当前排序）" % (
+                len(results), only_fav_txt, total))
 
     def clear_search(self):
         self.ed_prompt.clear()
@@ -1118,6 +1197,10 @@ class ImageLookupDialog(QDialog):
             combo.setCurrentIndex(0)
         self._resolution_filter = None
         self._update_resolution_button()
+        if getattr(self, "chk_fav", None) is not None:
+            self.chk_fav.blockSignals(True)
+            self.chk_fav.setChecked(False)
+            self.chk_fav.blockSignals(False)
         self.run_search()
 
     # ---------------- single image ----------------
@@ -1290,6 +1373,11 @@ class ImageLookupDialog(QDialog):
                 self.current_path = ""
                 self.tabs.setCurrentIndex(1)
                 self.run_search()
+        elif getattr(dlg, "favorites_changed", False):
+            try:
+                self.run_search()
+            except Exception:
+                pass
 
     def jump_current(self):
         if not self.matches:
@@ -1342,7 +1430,7 @@ class ImageLookupDialog(QDialog):
         dlg = ImageViewerDialog(self, paths or [p], idx,
                                 projects=self._cfg().get("projects") or [])
         dlg.exec()
-        if dlg.deleted_paths:
+        if dlg.deleted_paths or getattr(dlg, "favorites_changed", False):
             try:
                 self.run_search()
             except Exception:

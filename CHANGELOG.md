@@ -1,5 +1,15 @@
 # 更新记录
 
+## 看图器收藏 + 图库“仅收藏”筛选（2026-12-20 凌晨）
+
+- 用户需求：给看图器加收藏功能；快捷键用数字小键盘 5，且和别的键一样受 NumLock 影响（关 = 触发，开 = 无动作）。
+- 数据（`image_library.py`）：本地 `图片收藏.json`（`.gitignore`；`FAVORITES_PATH`、`load_favorites/save_favorites`，原子写）。收藏按“图”算：`toggle_favorite` 存原图根（沿 sidecar `derived_from` 链）；`favorite_match_paths` 把原图+各代超分算同一张（`_favorite_upscale_map` 链）；`is_favorite`、`remove_favorite`（组内还有文件则保留收藏）；不写 DB（索引可丢弃）。
+- 看图器（`library_ui.py`）：顶栏 `☆ 收藏` / `★ 已收藏` 按钮；小键盘 5（NumLock 关 → Qt `Key_Clear`；开 → `Key_5` 不触发）；1.2s 浮层提示；`←/→` 同步状态；删除图片时 `remove_favorite`；关闭后调用方 `run_search` 刷新。
+- 图库（`ImageLookupDialog`）：筛选栏 `仅收藏` 勾选（`run_search` 用 `favorite_match_paths` 过滤）；图片列前 `★` 标记；`clear_search` 复位；结果标签带“（仅收藏）”。
+- 测试（临时图片/临时 DB/临时收藏文件）：收藏存根、原图↔超分同组、`favorite_match_paths`；看图器小键盘 5 NumLock 关触发/开不触发、按钮文字；图库“仅收藏”只出 `orig_2x.png` 且带 ★；删除组内一张保留收藏、组全无才移除；`py_compile` 通过。
+- 部署：exe 重新打包，C/E 同步；旧 exe 备份 `批量生图_old_20261219_33.exe`；`--smoke` 退出 0。
+- 文档：README/使用说明/项目文档/功能大全 §1.10/§1.11/§3/交接日志 §33 同步。
+
 ## LoRA 选择框：拖动排序 + 现有 LoRA 预排（2026-12-19 晚上）
 
 - 用户需求：LoRA 选择框加拖动排序；先把现有 LoRA 按“画风 → 防崩坏 → 角色 → NSFW”排好（分类/自定义集合以后再做）。
