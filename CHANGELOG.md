@@ -1,5 +1,14 @@
 # 更新记录
 
+## 手部/肢体 LoRA 补齐安装（2026-12-19 15:4x）
+
+- 用户手动下载后，已安装并校验：
+  - `fingers_adjuster_illustrious2.0stable_v1.0.safetensors`（20.6MB，Fingers adjusters 2.0；safetensors 2166 tensors；基座 metadata 为 SDXL，页面为 Illustrious 2.0 stable；WAI v17 基座 Illustrious 0.1，兼容性需实测）
+  - `highresbodyfix_v1.safetensors`（104.3MB，Better Anatomy at High Resolutions；4380 tensors；48 张训练；Noob 系高分辨率人体修正，可能改画风）
+- 加上此前 `Better-Hands-IL.safetensors`（54.8MB，触发 `hand`，SFW 0.55 实测正常），E 盘 loras 现 15 个；ComfyUI 服务端 LoRA 列表已识别全部 3 个；无需重打包 exe。
+- 建议：Better-Hands 0.55–0.7（加 `hand` 触发）；Fingers 0.5–0.8；highresbodyfix 0.5–0.7（较高分辨率）；**一次只加一个修正 LoRA**，别叠三个；手型怪可换 Fingers 0.1 版；肢体优先调分辨率/CFG。
+- 注意：未自动挂到任何项目；在 LoRA 选择里手动勾选，与风格 LoRA 一起用；各文件为本地模型，不入库。
+
 ## ＋双人按钮修复 / 项目右键两步删除 / 上下构图 / 手部 LoRA（2026-12-19 下午）
 
 - **修复 `＋双人` 运行一次后变灰**：`on_generated()` 普通结束分支漏了重新启用 `btn_add_multi`；现在普通生成/停止/队列结束后都会恢复。队列运行中/生成中仍按设计禁用。
@@ -10,7 +19,7 @@
   - SFW 实测：左右并排 + Better-Hands 稳定；上下叠放提示词能出上下关系，但一张 896×640 测试出现人物重叠/身体错位/遮挡，**不保证**；建议上下构图用偏竖画布、明确姿势、多挑几张，或等 Phase 2 区域采样器。
 - **手部/肢体 LoRA**：
   - 已下载安装 **Better-Hands-IL**（E 盘 loras，54.8MB；触发词 `hand`；建议 0.55–0.7）→ SFW 实测（左右并排，0.55）手部正常、无额外手指问题；
-  - `Fingers adjusters`（20.6MB）与 `[NOOBXL] Better Anatomy at High resolutions`（104.3MB）在 Civitai 下载被反爬/登录拦住（返回 HTML，不是模型文件），**未安装**；需要时请浏览器手动下载放 E 盘 loras；
+  - `Fingers adjusters`（20.6MB）与 `[NOOBXL] Better Anatomy at High resolutions`（104.3MB）当时在 Civitai 下载被反爬/登录拦住（返回 HTML，不是模型文件），未由我下载；**后续用户手动下载后已安装，见下方最新记录**；
   - **未自动挂到任何项目**：在 LoRA 选择里和风格 LoRA 一起勾即可；手部 LoRA 只是辅助，不是万能；肢体崩坏优先调分辨率/CFG，别一次堆多个修正 LoRA。
 - 测试：`＋双人` re-enable；两步确认（第一次 No 取消、两次 Yes 删除、右键/队列路径）；合并 stack prompt、分区 stack 区域；Better-Hands 在服务端 LoRA 列表可见；SFW 侧边+手部 LoRA、以及 stack 测试；C/E smoke。
 - 还顺手更新文档；测试输出已清理，公开仓库只提交安全文件。
