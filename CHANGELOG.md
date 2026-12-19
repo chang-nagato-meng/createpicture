@@ -1,5 +1,11 @@
 # 更新记录
 
+## LoRA 路径推导修复（2026-12-19 下午）
+
+- `default_start_bat()` / `profile_lora_dir()` 改为从当前 profile 的 `start_bat` / `comfy_output` / `output_dir` 祖先目录推导，兼容 C 盘与 E 盘两套 ComfyUI 便携版；**E 盘 8189 环境不再错误使用 C 盘空的 LoRA 目录**。
+- 本地 `配置.json` 两个 profile 补上 `start_bat`：C 盘 Animagine → `C:\Users\17797\Desktop\createpicture\ComfyUI\run_nvidia_gpu.bat`；E 盘 WAI → `E:\createpicture\ComfyUI\run_nvidia_gpu.bat`。
+- 说明：LoRA 文件一直在 `E:\createpicture\ComfyUI\ComfyUI\models\loras`（12 个）；C 盘 `models\loras` 为空是正常的（没有给 Animagine 放 LoRA）。切到 8188 环境前需要把 LoRA 放到 C 盘目录或改用 8189。
+
 ## 删除图片 / 孤立 JSON 处理（2026-12-19）
 
 - 索引仍只扫描图片，单独 JSON 永不被索引；`search_images` 跳过不存在路径。

@@ -81,11 +81,37 @@ def default_profiles():
     ]
 
 
+def _path_ancestors(path, limit=8):
+    out = []
+    try:
+        d = os.path.abspath(str(path or ""))
+    except Exception:
+        return out
+    if not d:
+        return out
+    for _ in range(limit):
+        if not d:
+            break
+        out.append(d)
+        nd = os.path.dirname(d)
+        if nd == d:
+            break
+        d = nd
+    return out
+
+
 def default_start_bat(prof):
-    server = str(prof.get("server", ""))
-    if ":8189" in server or ":8188" in server:
-        return os.path.join(APP_DIR, "ComfyUI", "run_nvidia_gpu.bat")
-    return ""
+    """Derive the ComfyUI launcher from this profile's output dir (C/E portable layouts)."""
+    candidates = []
+    co = resolve_path(prof.get("comfy_output") or "")
+    for d in _path_ancestors(co):
+        candidates.append(os.path.join(d, "run_nvidia_gpu.bat"))
+        candidates.append(os.path.join(d, "ComfyUI", "run_nvidia_gpu.bat"))
+    candidates.append(os.path.join(APP_DIR, "ComfyUI", "run_nvidia_gpu.bat"))
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    return candidates[-1] if candidates else ""
 
 
 def resolve_path(p):
@@ -117,15 +143,23 @@ def effective_paths(cfg):
 
 # ---------------- LoRA ----------------
 def profile_lora_dir(prof):
-    """当前环境 ComfyUI 的 LoRA 目录（根据启动脚本/输出目录推导）。"""
+    """当前环境 ComfyUI 的 LoRA 目录（按启动脚本/输出目录推导，兼容 C/E 两套便携版）。"""
     candidates = []
+
+    def add_for(base):
+        if not base:
+            return
+        candidates.append(os.path.join(base, "ComfyUI", "ComfyUI", "models", "loras"))
+        candidates.append(os.path.join(base, "ComfyUI", "models", "loras"))
+        candidates.append(os.path.join(base, "models", "loras"))
+
     bat = prof.get("start_bat") or default_start_bat(prof)
     if bat:
-        bat_abs = resolve_path(bat)
-        candidates.append(os.path.join(os.path.dirname(bat_abs), "ComfyUI", "models", "loras"))
-    co = resolve_path(prof.get("comfy_output") or "")
-    if co:
-        candidates.append(os.path.join(os.path.dirname(co), "models", "loras"))
+        add_for(os.path.dirname(resolve_path(bat)))
+    for key in ("comfy_output", "output_dir"):
+        p = resolve_path(prof.get(key) or "")
+        for d in _path_ancestors(p):
+            add_for(d)
     for c in candidates:
         if c and os.path.isdir(c):
             return c
