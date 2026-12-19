@@ -382,13 +382,19 @@ class ImageViewerDialog(QDialog):
         if self._fullscreen:
             return
         self._fullscreen = True
-        self._saved_flags = self.windowFlags()
-        self._saved_geom = self.geometry()
+        self._saved_maximized = self.isMaximized()
+        try:
+            geo = self.normalGeometry()
+            self._saved_geom = geo if not geo.isEmpty() else self.geometry()
+        except Exception:
+            self._saved_geom = self.geometry()
         self._saved_margins = self._root.contentsMargins()
         for w in self._chrome:
             w.hide()
         self._root.setContentsMargins(0, 0, 0, 0)
-        self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint)
+        # Do NOT change windowFlags on a visible modal dialog: that hides the widget
+        # and can leave an invisible modal window blocking the main window.
+        # showFullScreen() alone is borderless on Windows.
         self.showFullScreen()
         self._rescale()
 
@@ -396,13 +402,18 @@ class ImageViewerDialog(QDialog):
         if not self._fullscreen:
             return
         self._fullscreen = False
-        self.setWindowFlags(self._saved_flags)
-        self.showNormal()
-        self.setGeometry(self._saved_geom)
         m = self._saved_margins
         self._root.setContentsMargins(m.left(), m.top(), m.right(), m.bottom())
         for w in self._chrome:
             w.show()
+        self.showNormal()
+        if getattr(self, "_saved_maximized", False):
+            self.showMaximized()
+        else:
+            try:
+                self.setGeometry(self._saved_geom)
+            except Exception:
+                pass
         self._rescale()
 
     def eventFilter(self, obj, event):

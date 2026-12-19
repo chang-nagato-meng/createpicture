@@ -1,14 +1,22 @@
 # 更新记录
 
+## 修复：看图器全屏后模态卡死/透明空壳（2026-12-19 18:40）
+
+- 现象（用户反馈）：点“全屏”后像叠了一层透明窗口，主窗口点哪都“叮”一声（被模态挡住），批量生图关不掉，只能任务管理器结束进程。
+- 根因：`ImageViewerDialog.enter_fullscreen()` 在**正在显示、处于 `exec()` 模态循环**的对话框上调用 `setWindowFlags(... | Qt.FramelessWindowHint)`（退出又 `setWindowFlags(saved)`）。Qt 会因此隐藏/重建窗口，但模态循环还卡着；窗口成了不可见的空壳，主窗口被模态阻塞 → 点按钮出系统提示音、无法正常关闭。
+- 修复：全屏切换不再改 `windowFlags`。`enter_fullscreen()` 直接 `showFullScreen()`（Windows 的全屏本身就是无边框，不需要额外 `FramelessWindowHint`）；`exit_fullscreen()` 用 `showNormal()` 并恢复 `normalGeometry()`/最大化状态。隐藏按钮·信息栏与 0 边距保留。
+- 测试：`py_compile` 通过；**模态 `exec()` 离屏测试**：进入全屏后 `isVisible=True / isFullScreen=True / activeModalWidget()==dialog`、按钮与信息栏隐藏；`Esc` 后 `isFullScreen=False`、仍可见、仍为活动模态、`exec()` 正常返回；`批量生图.exe --smoke` 通过；C/E 同步。
+- 文档：README/使用说明/项目文档/功能大全/交接日志 §29 同步。
+
 ## 内置看图器：无边框全屏 + ↑/↓ 缩放（2026-12-19 傍晚）
 
 - 用户要求：内置看图器加“类似 Windows 看图器”的无边框、仅图片全屏模式；按 Esc 退出；放大/缩小分别绑定键盘上箭头/下箭头。
 - 实现（`library_ui.ImageViewerDialog`）：
-  - 新增 `enter_fullscreen()/exit_fullscreen()/toggle_fullscreen()`：进入时保存 WindowFlags/geometry/margins，隐藏顶部按钮与底部信息栏（`_chrome`）、边距归零，`Qt.FramelessWindowHint + showFullScreen()`；退出恢复原窗口。
+  - 新增 `enter_fullscreen()/exit_fullscreen()/toggle_fullscreen()`：进入时保存 geometry/margins，隐藏顶部按钮与底部信息栏（`_chrome`）、边距归零，`showFullScreen()`；退出 `showNormal()` 并恢复窗口与最大化状态。（注：初版误加 `Qt.FramelessWindowHint` 导致模态卡死，已由上方修复条目改正。）
   - 进入方式：顶部新增“全屏”按钮、双击图片、`F11`；`Esc` 在全屏时只退出全屏，窗口模式下仍关闭看图器（`_esc()` 分派）。
   - 键盘缩放：窗口级 `QShortcut` + `keyPressEvent` 绑定 `↑`=放大、`↓`=缩小（与原有 `+/-`、`Ctrl+滚轮` 并存）；`←/→` 翻页、`Delete` 直删、`0/1` 保留。
   - 双击由 `image_label.installEventFilter(self)` + `eventFilter` 处理。
-- 测试：`py_compile` 通过；离屏 smoke（临时 PNG）：fit×zoom 正常、快捷键对象存在、进全屏后 `_fullscreen=True` 且带 `FramelessWindowHint`、按钮/信息栏隐藏；`Esc` 退出后恢复且不关闭；窗口模式 `Esc` 正常关闭；`批量生图.exe --smoke` 通过。
+- 测试：`py_compile` 通过；离屏 smoke（临时 PNG）：fit×zoom 正常、快捷键对象存在、进全屏后 `_fullscreen=True`、按钮/信息栏隐藏；`Esc` 退出后恢复且不关闭；窗口模式 `Esc` 正常关闭；`批量生图.exe --smoke` 通过。
 - 文档：README / 使用说明 / 项目文档 / 功能大全 / 交接日志 §27 同步；已重新打包部署（旧 exe 备份为 `批量生图_old_20261219_27.exe`）。
 
 ## 分辨率筛选修正：超分图按实际尺寸归类（2026-12-19 傍晚）
