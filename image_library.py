@@ -587,13 +587,29 @@ def _lora_set_matches(recorded_names, query_tokens, exact):
     return bt(0)
 
 
+def _actual_size_sql(col):
+    """SQL expression for the displayed image's actual width/height.
+
+    params_json stores the generation size. For upscaled derivatives, the sidecar also stores
+    upscale.scale (2**rounds); actual size = generation size * scale. Rows without valid
+    params_json return NULL (and only appear when no resolution filter is active).
+    """
+    if col not in ("width", "height"):
+        col = "width"
+    factor = ("CASE WHEN COALESCE(is_upscale,0)=1 AND json_valid(upscale_json) "
+              "THEN COALESCE(CAST(json_extract(upscale_json,'$.scale') AS INTEGER),1) ELSE 1 END")
+    return ("CASE WHEN json_valid(params_json) "
+            "THEN CAST(json_extract(params_json,'$." + col + "') AS INTEGER) * (" + factor + ") "
+            "ELSE NULL END")
+
+
 def search_images(db_path=None, prompt="", exact_prompt=False, lora_text="", exact_loras=False,
                   seed="", project="", character="", model="", width=None, height=None,
                   limit=300, prefer_upscaled=True, sort="mtime_desc"):
     """Search indexed images. Prompt matching is case-insensitive/whitespace-normalized.
 
-    width/height (optional pair) filter by the actual image dimensions stored in params_json
-    (upscaled derivatives use their own upscaled dimensions).
+    width/height (optional pair) filter by the actual displayed image dimensions: generation
+    width/height * upscale.scale for upscaled derivatives.
     prefer_upscaled=True hides an original row when a live upscaled derivative exists.
     """
     db_path = db_path or DEFAULT_DB_PATH
@@ -630,9 +646,9 @@ def search_images(db_path=None, prompt="", exact_prompt=False, lora_text="", exa
             w = int(width); h = int(height)
         except (TypeError, ValueError):
             return []
-        where.append("CASE WHEN json_valid(params_json) THEN CAST(json_extract(params_json,'$.width') AS INTEGER) END = ?")
+        where.append("%s = ?" % _actual_size_sql("width"))
         params.append(w)
-        where.append("CASE WHEN json_valid(params_json) THEN CAST(json_extract(params_json,'$.height') AS INTEGER) END = ?")
+        where.append("%s = ?" % _actual_size_sql("height"))
         params.append(h)
     for name in lora_names:
         where.append("EXISTS (SELECT 1 FROM image_loras il WHERE il.image_id = images.id AND il.name LIKE ? ESCAPE '\\')")
@@ -844,11 +860,10 @@ def distinct_resolutions(db_path=None):
     try:
         ensure_schema(con)
         rows = con.execute(
-            "SELECT CAST(json_extract(params_json,'$.width') AS INTEGER) AS w, "
-            "CAST(json_extract(params_json,'$.height') AS INTEGER) AS h, COUNT(*) AS n "
+            "SELECT %s AS w, %s AS h, COUNT(*) AS n "
             "FROM images WHERE params_json IS NOT NULL AND params_json <> '' AND json_valid(params_json) "
             "GROUP BY w, h HAVING w IS NOT NULL AND h IS NOT NULL AND w > 0 AND h > 0 "
-            "ORDER BY n DESC, w DESC, h DESC").fetchall()
+            "ORDER BY n DESC, w DESC, h DESC" % (_actual_size_sql("width"), _actual_size_sql("height"))).fetchall()
         out = [{"width": int(r["w"]), "height": int(r["h"]), "count": int(r["n"])} for r in rows]
     except Exception:
         out = []
