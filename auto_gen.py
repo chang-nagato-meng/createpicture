@@ -144,14 +144,12 @@ def build_graph(cfg, prompt, negative, seed, prefix):
     return graph
 
 
-def build_multi_graph(cfg, multi, seed, prefix):
-    """Two-person project graph.
+def build_rs_multi_graph(cfg, multi, seed, prefix):
+    """Two-person graph using RS MultiCharacter Sampler.
 
-    mode=merged (default): scene + left + right prompts are merged into one global
-    prompt. SFW A/B tests showed this keeps the full two-person composition far
-    better than native per-region conditioning.
-    mode=regional: experimental native area conditioning (ConditioningSetAreaPercentage);
-    kept for testing, not recommended as the default (can crop into close-ups).
+    Shared scene prompt goes to the sampler; left/right character prompts and
+    optional per-side LoRAs go into RSMultiCharacterPrompts.  Boxes are derived
+    from the existing left/top fraction (split) and compose (side/stack).
     """
     m = multi or {}
     left = m.get("left") or {}
@@ -160,9 +158,138 @@ def build_multi_graph(cfg, multi, seed, prefix):
     lprompt = str(left.get("prompt") or "").strip()
     rprompt = str(right.get("prompt") or "").strip()
     negative = str(m.get("negative") or cfg.get("negative") or "").strip()
+    split = float(m.get("split", 0.5) or 0.5)
+    split = max(0.2, min(0.8, split))
+    compose = str(m.get("compose") or "auto").strip().lower()
+
+    def lora_name(side):
+        name = str((side or {}).get("lora") or "").strip()
+        return name if name and name.lower() != "none" else "None"
+
+    def lora_strength(side):
+        try:
+            return max(0.0, min(2.0, float((side or {}).get("lora_strength", 0.8))))
+        except (TypeError, ValueError):
+            return 0.8
+
+    prompts = {"character_count": 2}
+    for i in range(1, 11):
+        prompts["character%d_enable" % i] = True
+        prompts["character%d" % i] = ""
+        prompts["character%d_uc" % i] = ""
+        prompts["character%d_x" % i] = 0.5
+        prompts["character%d_y" % i] = 0.5
+    prompts.update({
+        "layout_mode": "boxes",
+        "character1": lprompt,
+        "character2": rprompt,
+        "character1_lora": lora_name(left),
+        "character1_lora_strength": lora_strength(left),
+        "character1_lora_clip_strength": 0.0,
+        "character2_lora": lora_name(right),
+        "character2_lora_strength": lora_strength(right),
+        "character2_lora_clip_strength": 0.0,
+    })
+    for i in (1, 2):
+        prompts["character%d_kind" % i] = "character"
+        prompts["character%d_text" % i] = ""
+        prompts["character%d_geometry" % i] = "box"
+    if compose == "stack":
+        prompts.update({
+            "character1_x": 0.5, "character1_y": round(split / 2.0, 4),
+            "character1_width": 0.94, "character1_height": round(split, 4),
+            "character2_x": 0.5, "character2_y": round((1.0 + split) / 2.0, 4),
+            "character2_width": 0.94, "character2_height": round(1.0 - split, 4),
+        })
+    else:
+        prompts.update({
+            "character1_x": round(split / 2.0, 4), "character1_y": 0.5,
+            "character1_width": round(split, 4), "character1_height": 0.92,
+            "character2_x": round((1.0 + split) / 2.0, 4), "character2_y": 0.5,
+            "character2_width": round(1.0 - split, 4), "character2_height": 0.92,
+        })
+
+    graph = {
+        "1": {"class_type": "CheckpointLoaderSimple",
+              "inputs": {"ckpt_name": cfg["checkpoint"]}},
+        "2": {"class_type": "RSMultiCharacterPrompts",
+              "inputs": prompts},
+        "3": {"class_type": "RSMultiCharacterSampler",
+              "inputs": {
+                  "model": ["1", 0], "clip": ["1", 1], "vae": ["1", 2],
+                  "character_pipe": ["2", 0],
+                  "prompt": scene,
+                  "negative_prompt": negative,
+                  "width": cfg["width"], "height": cfg["height"],
+                  "seed": seed, "steps": cfg["steps"], "cfg": cfg["cfg"],
+                  "sampler_name": cfg["sampler_name"], "scheduler": cfg["scheduler"],
+                  "autosave": False, "save_format": "PNG", "webp_quality": 90,
+                  "prompt_syntax": "ComfyUI", "use_image_settings": False,
+                  "region_feather": 0.04, "initial_common_prior": 0.05,
+                  "common_after_step3_boost": 0.1, "initial_character_gain": 1.7,
+                  "initial_spatial_separation": 0.9, "boundary_hold_steps": 3,
+                  "boundary_decrement": 0.2,
+              }},
+        "4": {"class_type": "SaveImage",
+              "inputs": {"images": ["3", 0], "filename_prefix": prefix}},
+    }
+
+    # Shared project LoRAs still load as a normal global chain.
+    model_ref = ["1", 0]
+    clip_ref = ["1", 1]
+    has_loras = False
+    for i, l in enumerate(cfg.get("loras") or []):
+        name = str(l.get("name") or "").strip()
+        if not name:
+            continue
+        has_loras = True
+        try:
+            strength = float(l.get("strength", 0.8))
+        except (TypeError, ValueError):
+            strength = 0.8
+        nid = str(30 + i)
+        graph[nid] = {
+            "class_type": "LoraLoader",
+            "inputs": {
+                "model": [model_ref[0], model_ref[1]],
+                "clip": [clip_ref[0], clip_ref[1]],
+                "lora_name": name,
+                "strength_model": strength,
+                "strength_clip": strength,
+            },
+        }
+        model_ref = [nid, 0]
+        clip_ref = [nid, 1]
+    if has_loras:
+        graph["3"]["inputs"]["model"] = [model_ref[0], model_ref[1]]
+        graph["3"]["inputs"]["clip"] = [clip_ref[0], clip_ref[1]]
+    return graph
+
+
+def build_multi_graph(cfg, multi, seed, prefix):
+    """Two-person project graph.
+
+    mode=merged (default): scene + left + right prompts are merged into one global
+    prompt. SFW A/B tests showed this keeps the full two-person composition far
+    better than native per-region conditioning.
+    mode=rs: RS MultiCharacter Sampler with independent per-character prompts,
+    per-side character LoRA and box regions (E ComfyUI custom node).
+    mode=regional: experimental native area conditioning (ConditioningSetAreaPercentage);
+    kept for testing, not recommended as the default (can crop into close-ups).
+    """
+    m = multi or {}
+    mode = str(m.get("mode") or "merged").strip().lower()
+    if mode == "rs":
+        return build_rs_multi_graph(cfg, m, seed, prefix)
+    left = m.get("left") or {}
+    right = m.get("right") or {}
+    scene = str(m.get("scene") or "").strip()
+    lprompt = str(left.get("prompt") or "").strip()
+    rprompt = str(right.get("prompt") or "").strip()
+    negative = str(m.get("negative") or cfg.get("negative") or "").strip()
     merged_prompt = ", ".join(p for p in (scene, lprompt, rprompt) if p)
     compose = str(m.get("compose") or "auto").strip().lower()
-    if str(m.get("mode") or "merged").strip().lower() != "regional":
+    if mode != "regional":
         # Composition hint for merged mode (never a hard region; just prompt guidance).
         hint = ""
         if compose == "side":

@@ -594,8 +594,8 @@ def _new_multi_group():
     return {
         "scene": "2girls, yuri, ",
         "negative": MULTI_DEFAULT_NEGATIVE,
-        "left": {"name": "角色A", "prompt": ""},
-        "right": {"name": "角色B", "prompt": ""},
+        "left": {"name": "角色A", "prompt": "", "lora": "", "lora_strength": 0.8},
+        "right": {"name": "角色B", "prompt": "", "lora": "", "lora_strength": 0.8},
         "count": 1,
         "split": 0.5,
         "global_strength": 0.8,
@@ -620,6 +620,11 @@ def _normalize_multi_group(g):
             g[side] = sd
         sd.setdefault("name", default_name)
         sd.setdefault("prompt", "")
+        sd["lora"] = str(sd.get("lora") or "").strip()
+        try:
+            sd["lora_strength"] = max(0.0, min(2.0, float(sd.get("lora_strength", 0.8))))
+        except (TypeError, ValueError):
+            sd["lora_strength"] = 0.8
     try:
         g["count"] = max(1, min(99, int(g.get("count", 1) or 1)))
     except Exception:
@@ -636,7 +641,7 @@ def _normalize_multi_group(g):
         g["region_strength"] = max(0.0, min(2.0, float(g.get("region_strength", 1.0))))
     except Exception:
         g["region_strength"] = 1.0
-    if str(g.get("mode") or "").strip().lower() not in ("merged", "regional"):
+    if str(g.get("mode") or "").strip().lower() not in ("merged", "regional", "rs"):
         g["mode"] = "merged"
     else:
         g["mode"] = str(g["mode"]).strip().lower()
@@ -2302,6 +2307,8 @@ class MainWindow(QMainWindow):
         self._load_project_lora(idx, self._current_project_name())
         self.update_output_display()
         self.update_lora_label()
+        if 0 <= self.pidx < len(self.projects) and _is_multi_project(self.projects[self.pidx]):
+            self._refresh_multi_lora_choices()
         self.save_config()
         self.refresh_queue_list()
 
@@ -2391,10 +2398,12 @@ class MainWindow(QMainWindow):
         lay.setSpacing(8)
 
         hint = QLabel(
-            "双人项目：一个项目可放多组“双人人物”；每组有独立的场景/左+右 prompt/张数/构图，"
-            "共享上方 LoRA。默认“合并提示词”= 场景+左+右合成一条全局 prompt（SFW 实测构图最稳）；"
-            "“左右分区”是原生区域条件实验项，容易裁成特写，默认不推荐。"
-            "Phase 1 不支持每角色独立 LoRA；三人以上不承诺；本项目可加入队列混跑。")
+            "双人项目：一个项目可放多组“双人人物”；每组有独立的场景/左+右 prompt/张数/构图。"
+            "布局可选：合并提示词（场景+左右合成一条 prompt，SFW 最稳）；"
+            "RS 区域采样（左右/上下各自区域，左右角色可各挂一个角色 LoRA，需要 E 盘 ComfyUI 安装 RS MultiCharacter Sampler）；"
+            "左右分区（原生条件实验，容易裁成特写）。"
+            "上方项目 LoRA 始终是两边共享的画风/修手；RS 模式下请把角色 LoRA 选在左右各自的“角色 LoRA”里，"
+            "不要同时留在项目级 LoRA，否则会两边一起生效。三人以上不承诺；本项目可加入队列混跑。")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #555; background: #eef5ff; border: 1px solid #cfe3ff; border-radius: 6px; padding: 8px;")
         lay.addWidget(hint)
@@ -2407,7 +2416,7 @@ class MainWindow(QMainWindow):
         self.multi_group.currentIndexChanged.connect(self.on_multi_group_changed)
         g_row.addWidget(self.multi_group)
         self.btn_multi_add = QPushButton("＋ 人物")
-        self.btn_multi_add.setToolTip("在当前双人项目里新增一组双人人物（场景/左右 prompt/张数/构图独立；共享 LoRA）")
+        self.btn_multi_add.setToolTip("在当前双人项目里新增一组双人人物（场景/左右 prompt/张数/构图独立；项目 LoRA 共享；RS 模式左右可各自角色 LoRA）")
         self.btn_multi_add.clicked.connect(self.add_multi_group)
         g_row.addWidget(self.btn_multi_add)
         self.btn_multi_del = QPushButton("删除人物")
@@ -2454,13 +2463,35 @@ class MainWindow(QMainWindow):
                 ("左" if side == "left" else "右") + "角色的身份 tag + 外观/服装/表情/动作（只写这一个人）")
             prompt_edit.setFixedHeight(135)
             box.addWidget(prompt_edit)
+            lora_row = QHBoxLayout()
+            lora_row.addWidget(QLabel("角色 LoRA："))
+            lora_combo = QComboBox()
+            lora_combo.setMinimumWidth(180)
+            lora_combo.setToolTip(
+                "仅 RS 区域采样模式生效：这个角色自己的 LoRA（可选一个）。\n"
+                "上方项目 LoRA 仍是两边共享的画风/修手；如果原来把角色 LoRA 放在项目里，请移到这里并去掉项目级那份，"
+                "否则会同时作用到左右两个人。")
+            lora_row.addWidget(lora_combo, 1)
+            lora_spin = QDoubleSpinBox()
+            lora_spin.setRange(0.0, 2.0)
+            lora_spin.setSingleStep(0.05)
+            lora_spin.setDecimals(2)
+            lora_spin.setValue(0.8)
+            lora_spin.setFixedWidth(64)
+            lora_spin.setToolTip("这个角色 LoRA 的强度（仅 RS 模式）")
+            lora_row.addWidget(lora_spin)
+            box.addLayout(lora_row)
             cols.addLayout(box, 1)
             if side == "left":
                 self.multi_left_name = name_edit
                 self.multi_left_prompt = prompt_edit
+                self.multi_left_lora = lora_combo
+                self.multi_left_lora_strength = lora_spin
             else:
                 self.multi_right_name = name_edit
                 self.multi_right_prompt = prompt_edit
+                self.multi_right_lora = lora_combo
+                self.multi_right_lora_strength = lora_spin
         lay.addLayout(cols)
 
         lay.addWidget(QLabel("共享负面（留空则用配置里的通用负向）："))
@@ -2472,10 +2503,13 @@ class MainWindow(QMainWindow):
         opts = QHBoxLayout()
         opts.addWidget(QLabel("布局："))
         self.multi_mode = QComboBox()
-        self.multi_mode.addItem("合并提示词（推荐）", "merged")
-        self.multi_mode.addItem("左右分区（实验）", "regional")
+        self.multi_mode.addItem("合并提示词（推荐 SFW）", "merged")
+        self.multi_mode.addItem("RS 区域采样（各自角色 LoRA）", "rs")
+        self.multi_mode.addItem("左右分区（原生实验）", "regional")
         self.multi_mode.setToolTip(
             "合并提示词：场景+左+右合成一条全局 prompt；SFW 实测双人构图更稳。\n"
+            "RS 区域采样：场景单独传，左右/上下各自区域，左右角色可各挂一个角色 LoRA；\n"
+            "  依赖 E 盘 ComfyUI 的 RS MultiCharacter Sampler 节点；两人互串/身份合并时优先用这个。\n"
             "左右分区：原生 ConditioningSetAreaPercentage，实验性，容易把人物裁成特写，默认不推荐。")
         opts.addWidget(self.multi_mode)
         opts.addSpacing(10)
@@ -2486,7 +2520,7 @@ class MainWindow(QMainWindow):
         self.multi_compose.addItem("上下叠放", "stack")
         self.multi_compose.setToolTip(
             "合并模式：在 prompt 末尾追加构图提示（左右并排 / 上下叠放）；\n"
-            "分区实验模式：切换左右轴 / 上下轴。上下构图在超宽 21:9 里可能比例更怪，建议配合偏竖画布。")
+            "分区实验 / RS 模式：切换左右轴 / 上下轴。上下构图在超宽 21:9 里可能比例更怪，建议配合偏竖画布。")
         opts.addWidget(self.multi_compose)
         opts.addSpacing(12)
         opts.addWidget(QLabel("张数："))
@@ -2530,6 +2564,10 @@ class MainWindow(QMainWindow):
         self.multi_right_name.textChanged.connect(self.on_multi_changed)
         self.multi_left_prompt.textChanged.connect(self.on_multi_changed)
         self.multi_right_prompt.textChanged.connect(self.on_multi_changed)
+        self.multi_left_lora.currentIndexChanged.connect(self.on_multi_changed)
+        self.multi_right_lora.currentIndexChanged.connect(self.on_multi_changed)
+        self.multi_left_lora_strength.valueChanged.connect(self.on_multi_changed)
+        self.multi_right_lora_strength.valueChanged.connect(self.on_multi_changed)
         self.multi_seed.textChanged.connect(self.on_multi_changed)
         self.multi_split.valueChanged.connect(self.on_multi_changed)
         self.multi_global.valueChanged.connect(self.on_multi_changed)
@@ -2565,17 +2603,39 @@ class MainWindow(QMainWindow):
         g = groups[gi]
         self._multi_loading = True
         try:
+            left_side = g.get("left") or {}
+            right_side = g.get("right") or {}
             self.multi_scene.setPlainText(str(g.get("scene") or ""))
             self.multi_negative.setPlainText(str(g.get("negative") or ""))
-            self.multi_left_name.setText(str((g.get("left") or {}).get("name") or "角色A"))
-            self.multi_right_name.setText(str((g.get("right") or {}).get("name") or "角色B"))
-            self.multi_left_prompt.setPlainText(str((g.get("left") or {}).get("prompt") or ""))
-            self.multi_right_prompt.setPlainText(str((g.get("right") or {}).get("prompt") or ""))
+            self.multi_left_name.setText(str(left_side.get("name") or "角色A"))
+            self.multi_right_name.setText(str(right_side.get("name") or "角色B"))
+            self.multi_left_prompt.setPlainText(str(left_side.get("prompt") or ""))
+            self.multi_right_prompt.setPlainText(str(right_side.get("prompt") or ""))
+            self._refresh_multi_lora_choices(str(left_side.get("lora") or ""),
+                                             str(right_side.get("lora") or ""))
+            self.multi_left_lora.blockSignals(True)
+            self.multi_right_lora.blockSignals(True)
+            try:
+                self.multi_left_lora.setCurrentIndex(max(0, self.multi_left_lora.findData(str(left_side.get("lora") or ""))))
+                self.multi_right_lora.setCurrentIndex(max(0, self.multi_right_lora.findData(str(right_side.get("lora") or ""))))
+            finally:
+                self.multi_left_lora.blockSignals(False)
+                self.multi_right_lora.blockSignals(False)
+            try:
+                self.multi_left_lora_strength.setValue(float(left_side.get("lora_strength", 0.8)))
+            except (TypeError, ValueError):
+                self.multi_left_lora_strength.setValue(0.8)
+            try:
+                self.multi_right_lora_strength.setValue(float(right_side.get("lora_strength", 0.8)))
+            except (TypeError, ValueError):
+                self.multi_right_lora_strength.setValue(0.8)
             self.multi_count.setValue(int(g.get("count", 1) or 1))
             self.multi_seed.setText(str(g.get("seed") or ""))
             self.multi_split.setValue(int(round(float(g.get("split", 0.5)) * 100)))
             self.multi_global.setValue(float(g.get("global_strength", 0.8)))
-            mode = "regional" if str(g.get("mode") or "merged") == "regional" else "merged"
+            mode = str(g.get("mode") or "merged").strip().lower()
+            if mode not in ("merged", "regional", "rs"):
+                mode = "merged"
             self.multi_mode.setCurrentIndex(max(0, self.multi_mode.findData(mode)))
             compose = str(g.get("compose") or "auto")
             self.multi_compose.setCurrentIndex(max(0, self.multi_compose.findData(compose)))
@@ -2603,14 +2663,55 @@ class MainWindow(QMainWindow):
             self._multi_loading = False
         self._load_multi_group(gi)
 
+    def _refresh_multi_lora_choices(self, left_current=None, right_current=None):
+        if not hasattr(self, "multi_left_lora"):
+            return
+        try:
+            idx = int(self.model_combo.currentIndex())
+        except Exception:
+            idx = int(self.cfg.get("profile", 0) or 0)
+        profs = self.cfg.get("profiles") or []
+        prof = profs[idx] if 0 <= idx < len(profs) else {}
+        try:
+            names = available_loras(prof)
+        except Exception:
+            names = []
+        if left_current is None:
+            left_current = str(self.multi_left_lora.currentData() or "")
+        if right_current is None:
+            right_current = str(self.multi_right_lora.currentData() or "")
+        for combo, cur in ((self.multi_left_lora, str(left_current or "")),
+                           (self.multi_right_lora, str(right_current or ""))):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("（无）", "")
+            for n in names:
+                combo.addItem(n, n)
+            if cur and cur not in names:
+                combo.addItem(cur + "（未找到）", cur)
+            pos = combo.findData(cur)
+            combo.setCurrentIndex(pos if pos >= 0 else 0)
+            combo.blockSignals(False)
+
     def _update_multi_mode_ui(self):
-        regional = (self.multi_mode.currentData() == "regional")
-        self.multi_split.setEnabled(regional)
+        mode = str(self.multi_mode.currentData() or "merged")
+        regional = (mode == "regional")
+        rs = (mode == "rs")
+        self.multi_split.setEnabled(regional or rs)
         self.multi_global.setEnabled(regional)
-        self.multi_split.setToolTip("仅“左右分区（实验）”模式有效" if not regional else "左角色区域宽度百分比；默认 50%")
-        self.multi_global.setToolTip(
-            "仅“左右分区（实验）”模式有效" if not regional
-            else "共享场景/动作的全局权重；左右角色区域固定 1.0。特征互串时可尝试 0.5–0.7；场景/互动不够可 0.9–1.1")
+        for w in (self.multi_left_lora, self.multi_right_lora,
+                  self.multi_left_lora_strength, self.multi_right_lora_strength):
+            w.setEnabled(rs)
+        if rs:
+            self.multi_split.setToolTip("RS 模式：左/上角色区域所占百分比（依构图左右或上下）；默认 50%")
+            self.multi_global.setToolTip("仅“左右分区（原生实验）”模式有效；RS 模式不使用这个权重")
+        elif regional:
+            self.multi_split.setToolTip("左角色区域宽度百分比；默认 50%")
+            self.multi_global.setToolTip(
+                "共享场景/动作的全局权重；左右角色区域固定 1.0。特征互串时可尝试 0.5–0.7；场景/互动不够可 0.9–1.1")
+        else:
+            self.multi_split.setToolTip("仅“左右分区（原生实验）”或“RS 区域采样”模式有效")
+            self.multi_global.setToolTip("仅“左右分区（原生实验）”模式有效")
 
     def _update_multi_group_label(self):
         try:
@@ -2638,6 +2739,10 @@ class MainWindow(QMainWindow):
         right["name"] = self.multi_right_name.text().strip() or "角色B"
         left["prompt"] = self.multi_left_prompt.toPlainText().strip()
         right["prompt"] = self.multi_right_prompt.toPlainText().strip()
+        left["lora"] = str(self.multi_left_lora.currentData() or "").strip()
+        right["lora"] = str(self.multi_right_lora.currentData() or "").strip()
+        left["lora_strength"] = round(float(self.multi_left_lora_strength.value()), 2)
+        right["lora_strength"] = round(float(self.multi_right_lora_strength.value()), 2)
         g["left"] = left
         g["right"] = right
         g["count"] = int(self.multi_count.value())
@@ -2645,7 +2750,8 @@ class MainWindow(QMainWindow):
         g["split"] = round(int(self.multi_split.value()) / 100.0, 2)
         g["global_strength"] = round(float(self.multi_global.value()), 2)
         g["region_strength"] = 1.0
-        g["mode"] = "regional" if self.multi_mode.currentData() == "regional" else "merged"
+        mode = str(self.multi_mode.currentData() or "merged")
+        g["mode"] = mode if mode in ("merged", "regional", "rs") else "merged"
         g["compose"] = str(self.multi_compose.currentData() or "auto")
         g["enabled"] = bool(self.chk_multi_run.isChecked())
         m["active"] = gi
@@ -3861,6 +3967,48 @@ class MainWindow(QMainWindow):
                 loras_sel = [l for l in loras_sel if l["name"] not in missing]
         cfg["loras"] = loras_sel
 
+        # RS 区域采样：确认节点存在，并校验左右角色 LoRA（缺失时直接提示，避免提交后才报错）
+        rs_groups = []
+        if is_multi:
+            for g in (_multi_config(proj).get("groups") or []):
+                if not g.get("enabled", True):
+                    continue
+                if not (str((g.get("left") or {}).get("prompt") or "").strip()
+                        and str((g.get("right") or {}).get("prompt") or "").strip()):
+                    continue
+                if str(g.get("mode") or "").strip().lower() == "rs":
+                    rs_groups.append(g)
+        if rs_groups:
+            server = str(cfg.get("server") or "").rstrip("/")
+            rs_ok = False
+            try:
+                rs_info = auto_gen.get_json(server + "/object_info/RSMultiCharacterSampler")
+                rs_ok = bool(rs_info)
+            except Exception:
+                rs_ok = False
+            if not rs_ok:
+                QMessageBox.warning(
+                    self, "RS 节点缺失",
+                    "当前环境没有 RS MultiCharacter Sampler 节点。\n\n"
+                    "E 盘 ComfyUI 需要安装 ComfyUI_RS_MultiCharacter_Sampler 并重启 ComfyUI；"
+                    "C 盘环境未安装时请切换到 E 盘模型配置，或把该组布局改回“合并提示词”。")
+                return False
+            avail = set(available_loras(prof))
+            missing = []
+            for g in rs_groups:
+                for side in ("left", "right"):
+                    sd = g.get(side) if isinstance(g.get(side), dict) else {}
+                    lname = str(sd.get("lora") or "").strip()
+                    if lname and lname.lower() != "none" and lname not in avail:
+                        missing.append(lname)
+            if missing:
+                QMessageBox.warning(
+                    self, "角色 LoRA 缺失",
+                    "RS 模式左右角色 LoRA 在当前环境找不到：\n\n%s\n\n"
+                    "请到双人编辑器的“角色 LoRA”里重新选择，或把 LoRA 文件放到当前环境的 LoRA 目录。"
+                    % "\n".join(sorted(set(missing))))
+                return False
+
         # 出图目录准备
         for d in (comfy_out, target_out):
             try:
@@ -3902,7 +4050,8 @@ class MainWindow(QMainWindow):
                 if not (str((g.get("left") or {}).get("prompt") or "").strip()
                         and str((g.get("right") or {}).get("prompt") or "").strip()):
                     continue
-                mode_txt = "左右分区（实验）" if str(g.get("mode") or "merged") == "regional" else "合并提示词"
+                gmode = str(g.get("mode") or "merged").strip().lower()
+                mode_txt = {"regional": "左右分区（实验）", "rs": "RS 区域采样"}.get(gmode, "合并提示词")
                 compose_txt = {"side": "左右并排", "stack": "上下叠放"}.get(str(g.get("compose") or "auto"), "自动")
                 self.append_log("双人人物%d：左 %s / 右 %s；布局 %s；构图 %s；左区 %d%%；场景权重 %.2f；张数 %d" % (
                     gi,
@@ -3912,7 +4061,13 @@ class MainWindow(QMainWindow):
                     int(round(float(g.get("split", 0.5)) * 100)),
                     float(g.get("global_strength", 0.8)),
                     int(g.get("count", 1) or 1)))
-            self.append_log("共享 LoRA 按项目记忆；双人人物组共用")
+                if gmode == "rs":
+                    gs_l = g.get("left") or {}
+                    gs_r = g.get("right") or {}
+                    self.append_log("  RS 角色 LoRA：左 %s ×%.2f；右 %s ×%.2f" % (
+                        gs_l.get("lora") or "（无）", float(gs_l.get("lora_strength", 0.8) or 0),
+                        gs_r.get("lora") or "（无）", float(gs_r.get("lora_strength", 0.8) or 0)))
+            self.append_log("项目 LoRA 共享；RS 模式左右角色 LoRA 各自生效")
         if loras_sel:
             self.append_log("LoRA：%s" % "、".join("%s ×%.2f" % (l["name"], l["strength"]) for l in loras_sel))
 

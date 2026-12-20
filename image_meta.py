@@ -325,6 +325,19 @@ def build_run_meta(cfg, job, seed, prompt_id, image_path, profile_name=None):
     for l in (cfg.get("loras") or []):
         loras.append({"name": str(l.get("name") or ""),
                       "strength": _num(l.get("strength"), 0.0)})
+    # RS 模式下左右角色 LoRA 也实际生效，写入顶层 loras 以便图库按 LoRA 搜索。
+    if multi and str(multi.get("mode") or "").strip().lower() == "rs":
+        seen_lora = {(str(x.get("name") or ""), _num(x.get("strength"), 0.0)) for x in loras}
+        for side in ("left", "right"):
+            sd = multi.get(side) if isinstance(multi.get(side), dict) else {}
+            lname = str(sd.get("lora") or "").strip()
+            if not lname or lname.lower() == "none":
+                continue
+            lst = _num(sd.get("lora_strength"), 0.8)
+            if (lname, lst) in seen_lora:
+                continue
+            loras.append({"name": lname, "strength": lst, "role": side})
+            seen_lora.add((lname, lst))
     params = {
         "width": _num(cfg.get("width")),
         "height": _num(cfg.get("height")),

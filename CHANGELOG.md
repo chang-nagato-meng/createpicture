@@ -1,5 +1,18 @@
 # 更新记录
 
+## 双人项目 RS 区域采样 + 左右角色 LoRA（Phase 2，2026-12-20 晚上）
+
+- 需求：双人项目左右角色各自挂 LoRA；姿势随机即可，本轮不接 ControlNet。
+- 环境：E 盘 ComfyUI 0.48.0 / Python 3.13.14 安装 `ComfyUI_RS_MultiCharacter_Sampler` 1.2.7 到 `custom_nodes`；核心依赖已有，重启 8189 后节点注册成功；C 盘未安装（使用 RS 模式会被预检拦截并提示）。
+- 原型：WAI v17 + RS；1024×768、24 步、CFG 5.5、euler_ancestral；左 Sandrone `sandrone_il_v1.safetensors ×0.85`、右 Columbina `iColumbina.safetensors ×0.80`、项目全局 Better-Hands ×0.5；`layout_mode=boxes`，左右区域。两次实测分别 50.4s / 48.2s，两个角色特征分离，无合并。
+- 界面：双人编辑器布局新增 `RS 区域采样（各自角色 LoRA）`；每个角色栏新增 `角色 LoRA` 下拉 + 强度（仅 RS 启用，每侧 1 个）；原合并/左右分区保留。`_update_multi_mode_ui` 在 RS 启用左区占比、关闭场景权重；提示条说明需安装 RS 节点以及项目 LoRA 仍共享。
+- 数据：`multi.groups[].left/right` 增加 `lora`、`lora_strength`（旧组默认空/0.8）；`mode` 允许 `rs`；`_new_multi_group`/`_normalize_multi_group`/`_load_multi_group`/`_collect_multi_editor` 读写；`_refresh_multi_lora_choices` 用 `available_loras()` 填充左右下拉，模型环境切换时刷新。
+- 图构建：`auto_gen.build_multi_graph()` 新增 `mode=rs` 分支 `build_rs_multi_graph()`：`RSMultiCharacterPrompts`（10 槽、boxes、左右 prompt/角色 LoRA、clip 0）+ `RSMultiCharacterSampler`（共享 scene/negative/seed/params）+ `SaveImage`；`compose=side/stack` 与 `split` 决定左右/上下方框；项目 LoRA 仍用 `LoraLoader` 链接到 sampler。
+- 预检/元数据：`start_run` 校验 RS 节点和左右角色 LoRA 是否存在，缺失则弹窗；`image_meta.build_run_meta` 在顶层 `loras` 追加左右角色 LoRA（带 `role`），写入 sidecar / 图库可按其搜索。
+- 测试：单测 RS 图节点/左右 LoRA/栈式方框/全局 LoRA 链/sidecar；离屏 UI 读写；ComfyUI 提交实际图；`批量生图` 全管线临时配置端到端（输出 PNG + sidecar：mode=rs、seed=123456、两侧 LoRA 都在）；`py_compile` 通过。
+- 边界：每侧先支持 1 个角色 LoRA；不支持三人以上、ControlNet/ADetailer、通用工作流导入；两个不同 LoRA 更慢/更占显存；C 盘需自行安装 RS。
+- 部署：PyInstaller 重打包，C/E 同步；旧 exe 备份 `批量生图_old_20261219_37.exe`；`--smoke` 退出 0；哈希 `A22C8D732B444093249FA637686333C33ED05CF08CA44824D5C9FEF477D1FAA9`。
+
 ## 看图器“查看详情”跳转 + 删除搜索页旧按钮（2026-12-20 晚上）
 
 - 需求：筛图时在看图器顶栏一键跳到详细信息，方便看 Seed / Prompt 复刻。

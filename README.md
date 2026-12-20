@@ -21,18 +21,18 @@
 
 更多预览图在 [`preview/`](preview/)，均为打码演示版；真实截图请使用 SFW 内容自行替换。
 
-## 当前功能总览（2026-12-19）
+## 当前功能总览（2026-12-20）
 
 一句话：**一个窗口里完成“项目/角色 → 批量生成 → 队列混跑 → 图库反查 → 超分分类”**。
 
-- **项目体系**：单人项目（多角色卡片，各自正/负提示词、张数、`跑/不跑`）；双人项目（一个项目内多组“双人人物”，每组独立场景/左右 prompt/张数/构图/跑不跑，项目共享 LoRA）。
+- **项目体系**：单人项目（多角色卡片，各自正/负提示词、张数、`跑/不跑`）；双人项目（一个项目内多组“双人人物”，每组独立场景/左右 prompt/张数/构图/跑不跑；项目级 LoRA 共享，RS 模式下左右角色可各挂一个角色 LoRA）。
 - **队列**：勾选项目混跑、拖动排序、全队列进度；队列运行中仍可编辑其他项目；**点队列项目行，右侧出现编辑面板**（单人=角色，双人=人物组），直接改张数/跑不跑、全跑/全不跑，立即保存；**“结束后进行”**：当前生成还没结束时点一下，结束后自动开始已勾选的项目队列（再点取消；没在生成时点=直接开队列）。
-- **双人项目**：合并提示词默认（左右并排/上下叠放构图提示），左右分区为实验项；上下叠放不保证；`＋人物/删除人物/切换人物`；输出和 sidecar 带组信息。
+- **双人项目**：合并提示词默认（左右并排/上下叠放构图提示），**RS 区域采样**支持左右各自角色 LoRA（需在 ComfyUI 安装 RS MultiCharacter Sampler 节点），左右分区为实验项；上下叠放不保证；`＋人物/删除人物/切换人物`；输出和 sidecar 带组信息。
 - **LoRA**：按“环境+项目”记忆、多 LoRA 叠加、强度、备注、预览缩略图、拖动排序（顺序存本地 LoRA整理.json，并决定生成时 LoRA 链顺序）；手部/肢体修正 LoRA 可手动选（本地模型不入库）。
 - **防丢配置**：单实例锁、自动备份 `配置.json`（保留 60 份）、重启保留双人项目和角色/人物组启用状态、项目右键两步删除。
 - **图库 / 元数据**：每图 sidecar、SQLite 索引（增量/全量）、搜索/反查/优先超分版/内置看图器、**分辨率筛选按钮**、**收藏 / 仅收藏筛选**、旧项目别名、孤立 JSON 清理。
 - **超分 / 分类**：waifu2x 批量超分 + 元数据继承；DWPose 疑似姿态分类；独立人体初筛工具。
-- **验证边界**：手部/肢体 LoRA 只辅助、不保证；双人特征互串不能根治；Phase 2 计划区域采样器/attention couple/通用工作流导入。
+- **验证边界**：手部/肢体 LoRA 只辅助、不保证；双人特征互串不能根治；RS 区域采样已接入（每侧一个角色 LoRA），通用工作流导入、三人以上和强互动/复杂姿势仍未支持。
 
 > 预览图为此前版本的打码演示；当前版本新增的“双人人物组/点队列行右侧面板”以文字说明为准。
 
@@ -50,7 +50,7 @@
 ### 生成
 
 - **项目 → 角色卡片**：每个角色维护 正/负提示词、张数、`跑/不跑` 开关；支持添加/删除、改名、拖动排序、一键清空。
-- **双人项目（Phase 1，支持多组人物）**：`＋双人` 新建；一个项目可放多组“双人人物”（`＋人物` 新建、`删除人物`、`跑/不跑`、下拉切换）；每组独立保存场景/负面/左+右 prompt/张数/布局/构图/左区占比/场景权重，共享项目 LoRA。默认布局“合并提示词”（场景+左+右合成全局 prompt）；“构图：自动/左右并排/上下叠放”（合并模式追加提示词；分区实验切换左右/上下轴；上下叠放不保证，建议偏竖画布+明确姿势）。原生“左右分区”是实验项，实测易裁成特写，默认不推荐。双人项目 `kind:"multi"`，可加入队列混跑；队列行显示 `双人N组/M张`；点队列行可在右侧“项目人物（双人）”面板改每组张数/跑不跑；不支持每角色独立 LoRA/三人以上（Phase 2）。输出名 `项目序号_左名×右名_序号.png`；sidecar 记录组信息/左右 prompt/participants；重启后项目字段和角色 `enabled` 会保留（已修复此前降级/丢启用状态问题）。
+- **双人项目（Phase 2，RS 区域采样）**：`＋双人` 新建；一个项目可放多组“双人人物”（`＋人物` 新建、`删除人物`、`跑/不跑`、下拉切换）；每组独立保存场景/负面/左+右 prompt/张数/布局/构图/左区占比/场景权重/角色 LoRA，项目 LoRA 共享。布局有三档：默认“合并提示词”（场景+左+右合成全局 prompt）；“RS 区域采样”（WAI/Illustrious 测试通过：共享场景单独传，左右/上下各自区域，左右角色可各挂一个角色 LoRA；需当前 ComfyUI 安装 RS MultiCharacter Sampler 节点）；“左右分区（原生实验）”（ConditioningSetAreaPercentage，易裁成特写，不推荐）。“构图：自动/左右并排/上下叠放”仍控制左右/上下区域或追加提示。双人项目 `kind:"multi"`，可加入队列混跑；队列行显示 `双人N组/M张`；点队列行可在右侧“项目人物（双人）”面板改每组张数/跑不跑；RS 模式左右角色 LoRA 写入 sidecar 的 `loras`（带 `role:left/right`）及 `multi.groups`。输出名 `项目序号_左名×右名_序号.png`；不支持三人以上（Phase 2 仍未做）。重启保留逻辑不变（已修复此前降级/丢启用状态问题）。
 - **防覆盖/备份**：新版启动时加**单实例锁**（已有新版窗口时第二开会被拒绝）；每次保存配置前/启动时自动备份当前 `配置.json` 到 `配置备份/`（保留最近 60 份，已 gitignore），误覆盖时可将某份备份复制回 `配置.json`。**旧版 exe 不认锁**，仍可能覆盖配置；请只开新版并关闭所有旧窗口。
 - **项目删除**：项目下拉框/项目队列条目**右键 → 删除项目**；`－项目` 同入口；均两步确认（默认 No）；只删项目配置/队列项/LoRA 记忆，不删已生成图片；运行/队列中禁止删除。
 - **队列行编辑**：点项目队列行，右侧出现编辑面板；单人项目是“项目角色”（每个角色 `跑/不跑` + 张数），双人项目是“项目人物（双人）”（每个人物组 `跑/不跑` + 张数）；都支持全跑/全不跑、摘要和即时保存同步队列。
@@ -103,7 +103,7 @@
 1. 下载 [ComfyUI Windows 便携版](https://github.com/comfyanonymous/ComfyUI/releases)（NVIDIA 版），解压到本目录的 `ComfyUI/`；
 2. 准备一个 SDXL 检查点，放到 `ComfyUI/ComfyUI/models/checkpoints/`（示例用 Animagine XL 4.0 或 WAI-illustrious v17；模型不随仓库提供）；
 3. 把 `配置.example.json` 复制为 `配置.json`，按本机路径改 `profiles` 里的 `comfy_output` / `output_dir` / `start_bat` / `checkpoint`；
-4. 在 ComfyUI 的便携 Python 里安装 GUI 依赖：`ComfyUI\python_embeded\python.exe -m pip install PySide6`；AI 分类另需 `rtmlib onnxruntime opencv-python-headless`；超分需要 `waifu2x/waifu2x-ncnn-vulkan.exe`（见[相关链接](#相关链接与致谢)）；
+4. 在 ComfyUI 的便携 Python 里安装 GUI 依赖：`ComfyUI\python_embeded\python.exe -m pip install PySide6`；AI 分类另需 `rtmlib onnxruntime opencv-python-headless`；超分需要 `waifu2x/waifu2x-ncnn-vulkan.exe`（见[相关链接](#相关链接与致谢)）；双人 RS 区域采样需要在当前 ComfyUI 的 `custom_nodes` 安装 [RS MultiCharacter Sampler](https://github.com/raspie10032/ComfyUI_RS_MultiCharacter_Sampler) 并重启 ComfyUI（Python 3.11+；本机 E 盘 WAI 环境已验证，C 盘未装时启动前会提示）；
 5. 运行 `python gui.py`（或双击打包好的 exe / `双击-批量生图.bat` 使用命令行版）。
 
 ### 2. 第一次跑
@@ -159,7 +159,7 @@ createpicture/
 - **只支持 Windows + NVIDIA**；显存建议 8GB+。4GB 卡可尝试 `--lowvram` 和更低分辨率，但速度/稳定性不保证。
 - **需要先装好 ComfyUI 和模型**；仓库不包含模型、ComfyUI 本体、LoRA 和工作流所需的第三方节点。
 - **模型结构限制**：生成图由 `CheckpointLoaderSimple` + `LoraLoader` + `KSampler` 构建，只支持单检查点 SDXL 风格；**Anima 等 UNet/CLIP/VAE 分离加载的工作流尚未支持**。需要 Anima 的话要加“通用工作流 JSON 导入”或单独适配。
-- **双人项目限制（Phase 1）**：默认“合并提示词”本质仍是单条全局 prompt，能把两个角色都写清楚、减少漏写/单角色偏置；但 SDXL 的角色特征互串不能根治。`左右分区（实验）` 用原生 `ConditioningSetAreaPercentage`，SFW 实测容易裁成特写，默认不推荐；每组人物共享项目 LoRA，不支持每角色独立 LoRA、三人以上、强互动/复杂姿势，仍需 Phase 2（区域采样器/attention couple/工作流导入）或人工挑图。上下叠放构图仅提示词引导，不保证不重叠/不错位。
+- **双人项目限制（Phase 2）**：默认“合并提示词”本质仍是单条全局 prompt；RS 区域采样使用 `RSMultiCharacterSampler`，每侧**一个**角色 LoRA，仍需加载独立 LoRA 注意显存/速度（两个不同 LoRA 会分别计算），且身份互串/多手多脚仍不能根治。`左右分区（原生实验）` 用 `ConditioningSetAreaPercentage`，SFW 实测容易裁成特写，默认不推荐。不支持三人以上、强互动/复杂姿势、通用工作流导入；上下叠放构图仅提示或 RS 区域，不保证不重叠/不错位。C 盘 ComfyUI 如未安装 RS 节点，使用 RS 模式会被程序拦截并提示。
 - **没有一键安装器**；首次配置需要手动改 `配置.json`。
 - **不包含 iCloud 自动上传**（旧版功能已移除，图片请手动上传）。
 - 图库/队列/角色栏为单机单用户设计；没有多用户、权限与云同步。
@@ -169,6 +169,7 @@ createpicture/
 
 - [ComfyUI](https://github.com/comfyanonymous/ComfyUI) · [ComfyUI Releases](https://github.com/comfyanonymous/ComfyUI/releases)
 - [waifu2x-ncnn-vulkan](https://github.com/nihui/waifu2x-ncnn-vulkan)（超分）
+- [RS MultiCharacter Sampler](https://github.com/raspie10032/ComfyUI_RS_MultiCharacter_Sampler)（双人 RS 区域采样；自定义节点，不随仓库分发）
 - [rtmlib](https://github.com/Tau-J/rtmlib)（DWPose / RTMPose，AI 分类与人体初筛）
 - [PySide6](https://pypi.org/project/PySide6/)（Qt for Python）
 - [Animagine XL 4.0](https://huggingface.co/cagliostrolab/animagine-xl-4.0)（示例检查点；模型许可以模型页为准）
