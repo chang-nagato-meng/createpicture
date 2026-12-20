@@ -268,6 +268,21 @@ def available_loras(prof):
     return sorted(names, key=str.lower)
 
 
+DEFAULT_PROJECT_LORA_SPECS = (
+    ("fingers_adjuster_illustrious2.0stable_v1.0.safetensors", 0.55),
+    ("highresbodyfix_v1.safetensors", 0.55),
+)
+
+
+def default_project_loras(prof):
+    """Default LoRAs for newly-created projects, filtered by what this environment has."""
+    try:
+        names = set(available_loras(prof))
+    except Exception:
+        names = set()
+    return [{"name": n, "strength": s} for n, s in DEFAULT_PROJECT_LORA_SPECS if n in names]
+
+
 SHARED_ROOT = APP_DIR
 LORA_NOTES_PATH = os.path.join(SHARED_ROOT if os.path.isdir(SHARED_ROOT) else APP_DIR, "LoRA备注.json")
 
@@ -894,9 +909,10 @@ class LoraDragHandle(QLabel):
 
 
 class LoraDialog(QDialog):
-    def __init__(self, parent, names, selected, lora_dir="", notes=None):
+    def __init__(self, parent, names, selected, lora_dir="", notes=None, single=False):
         super().__init__(parent)
-        self.setWindowTitle("选择 LoRA")
+        self.single = bool(single)
+        self.setWindowTitle("选择角色 LoRA（单选）" if self.single else "选择 LoRA")
         self.resize(1000, 620)
         self.setStyleSheet("""
             QCheckBox { font-size: 14px; color: #222; }
@@ -924,6 +940,9 @@ class LoraDialog(QDialog):
                     sel[n] = 0.8
                 if str(l.get("note") or "").strip() and not note_map.get(n):
                     note_map[n] = str(l.get("note"))
+        if self.single and len(sel) > 1:
+            first = next(iter(sel))
+            sel = {first: sel[first]}
         all_names = list(names)
         for n in sel:
             if n not in all_names:
@@ -932,7 +951,13 @@ class LoraDialog(QDialog):
         pos = {n: i for i, n in enumerate(order)}
         all_names.sort(key=lambda n: pos.get(n, 10 ** 9))
         layout = QVBoxLayout(self)
-        tip = QLabel("勾选要启用的 LoRA，设强度（建议 0.6–0.9），可填备注（触发词/底模/版本/来源）。触发词要写进人物提示词里。\nLoRA 目录：" + (lora_dir or "（未找到）"))
+        if self.single:
+            tip_text = ("每个角色只选一个 LoRA；勾选新的会自动取消当前选择。可看预览/备注、改强度。\n"
+                        "LoRA 目录：" + (lora_dir or "（未找到）"))
+        else:
+            tip_text = ("勾选要启用的 LoRA，设强度（建议 0.6–0.9），可填备注（触发词/底模/版本/来源）。触发词要写进人物提示词里。\n"
+                        "LoRA 目录：" + (lora_dir or "（未找到）"))
+        tip = QLabel(tip_text)
         tip.setWordWrap(True)
         layout.addWidget(tip)
         scroll = QScrollArea()
@@ -966,7 +991,7 @@ class LoraDialog(QDialog):
             cb = QCheckBox(n)
             cb.setChecked(n in sel)
             cb.setStyleSheet("color: #1a7f37; font-weight: bold;" if n in sel else "")
-            cb.toggled.connect(lambda checked, w=cb: w.setStyleSheet("color: #1a7f37; font-weight: bold;" if checked else ""))
+            cb.toggled.connect(lambda checked, w=cb: self._on_lora_checkbox_toggled(w, checked))
             cb.setToolTip(n if n in known else n + "（未找到文件）")
             line1.addWidget(cb, 1)
             line1.addWidget(QLabel("强度"))
@@ -1129,12 +1154,26 @@ class LoraDialog(QDialog):
         else:
             QMessageBox.information(self, "提示", "这个 LoRA 还没有上传预览图。")
 
+    def _on_lora_checkbox_toggled(self, cb, checked):
+        cb.setStyleSheet("color: #1a7f37; font-weight: bold;" if checked else "")
+        if not checked or not self.single:
+            return
+        for n, other, sp, note, thumb in self.rows:
+            if other is cb or not other.isChecked():
+                continue
+            other.blockSignals(True)
+            other.setChecked(False)
+            other.setStyleSheet("")
+            other.blockSignals(False)
+
     def result_loras(self):
         out = []
         for n, cb, sp, note, thumb in self.rows:
             if cb.isChecked():
                 out.append({"name": n, "strength": round(float(sp.value()), 2),
                             "note": note.text().strip()})
+                if self.single:
+                    break
         return out
 
     def result_notes(self):
@@ -2127,6 +2166,14 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _seed_default_project_loras(self, project_name, profile_idx=None):
+        try:
+            idx = int(profile_idx if profile_idx is not None else self.model_combo.currentIndex())
+            prof = self.cfg["profiles"][idx]
+            prof.setdefault("project_loras", {})[project_name] = default_project_loras(prof)
+        except Exception:
+            pass
+
     def _load_project_lora(self, profile_idx, project_name=None):
         try:
             prof = self.cfg["profiles"][int(profile_idx)]
@@ -2324,8 +2371,6 @@ class MainWindow(QMainWindow):
         self._load_project_lora(idx, self._current_project_name())
         self.update_output_display()
         self.update_lora_label()
-        if 0 <= self.pidx < len(self.projects) and _is_multi_project(self.projects[self.pidx]):
-            self._refresh_multi_lora_choices()
         self.save_config()
         self.refresh_queue_list()
 
@@ -2466,6 +2511,8 @@ class MainWindow(QMainWindow):
 
         cols = QHBoxLayout()
         cols.setSpacing(10)
+        self.multi_left_lora_name = ""
+        self.multi_right_lora_name = ""
         for side, title in (("left", "左角色"), ("right", "右角色")):
             box = QVBoxLayout()
             box.setSpacing(4)
@@ -2482,13 +2529,13 @@ class MainWindow(QMainWindow):
             box.addWidget(prompt_edit)
             lora_row = QHBoxLayout()
             lora_row.addWidget(QLabel("角色 LoRA："))
-            lora_combo = QComboBox()
-            lora_combo.setMinimumWidth(180)
-            lora_combo.setToolTip(
-                "仅 RS 区域采样模式生效：这个角色自己的 LoRA（可选一个）。\n"
-                "上方项目 LoRA 仍是两边共享的画风/修手；如果原来把角色 LoRA 放在项目里，请移到这里并去掉项目级那份，"
-                "否则会同时作用到左右两个人。")
-            lora_row.addWidget(lora_combo, 1)
+            lora_btn = QPushButton("（无）")
+            lora_btn.setMinimumWidth(190)
+            lora_btn.setToolTip(
+                "点击打开 LoRA 预览窗口（带预览图/备注/强度，每侧选 1 个）。\n"
+                "仅 RS 区域采样模式生效；上方项目 LoRA 仍是两边共享的画风/修手。")
+            lora_btn.clicked.connect(lambda checked=False, s=side: self.choose_multi_side_lora(s))
+            lora_row.addWidget(lora_btn, 1)
             lora_spin = QDoubleSpinBox()
             lora_spin.setRange(0.0, 2.0)
             lora_spin.setSingleStep(0.05)
@@ -2502,12 +2549,12 @@ class MainWindow(QMainWindow):
             if side == "left":
                 self.multi_left_name = name_edit
                 self.multi_left_prompt = prompt_edit
-                self.multi_left_lora = lora_combo
+                self.multi_left_lora_btn = lora_btn
                 self.multi_left_lora_strength = lora_spin
             else:
                 self.multi_right_name = name_edit
                 self.multi_right_prompt = prompt_edit
-                self.multi_right_lora = lora_combo
+                self.multi_right_lora_btn = lora_btn
                 self.multi_right_lora_strength = lora_spin
         lay.addLayout(cols)
 
@@ -2581,8 +2628,6 @@ class MainWindow(QMainWindow):
         self.multi_right_name.textChanged.connect(self.on_multi_changed)
         self.multi_left_prompt.textChanged.connect(self.on_multi_changed)
         self.multi_right_prompt.textChanged.connect(self.on_multi_changed)
-        self.multi_left_lora.currentIndexChanged.connect(self.on_multi_changed)
-        self.multi_right_lora.currentIndexChanged.connect(self.on_multi_changed)
         self.multi_left_lora_strength.valueChanged.connect(self.on_multi_changed)
         self.multi_right_lora_strength.valueChanged.connect(self.on_multi_changed)
         self.multi_seed.textChanged.connect(self.on_multi_changed)
@@ -2628,16 +2673,13 @@ class MainWindow(QMainWindow):
             self.multi_right_name.setText(str(right_side.get("name") or "角色B"))
             self.multi_left_prompt.setPlainText(str(left_side.get("prompt") or ""))
             self.multi_right_prompt.setPlainText(str(right_side.get("prompt") or ""))
-            self._refresh_multi_lora_choices(str(left_side.get("lora") or ""),
-                                             str(right_side.get("lora") or ""))
-            self.multi_left_lora.blockSignals(True)
-            self.multi_right_lora.blockSignals(True)
-            try:
-                self.multi_left_lora.setCurrentIndex(max(0, self.multi_left_lora.findData(str(left_side.get("lora") or ""))))
-                self.multi_right_lora.setCurrentIndex(max(0, self.multi_right_lora.findData(str(right_side.get("lora") or ""))))
-            finally:
-                self.multi_left_lora.blockSignals(False)
-                self.multi_right_lora.blockSignals(False)
+            self.multi_left_lora_name = str(left_side.get("lora") or "").strip()
+            self.multi_right_lora_name = str(right_side.get("lora") or "").strip()
+            if self.multi_left_lora_name.lower() == "none":
+                self.multi_left_lora_name = ""
+            if self.multi_right_lora_name.lower() == "none":
+                self.multi_right_lora_name = ""
+            self._update_multi_side_lora_buttons()
             try:
                 self.multi_left_lora_strength.setValue(float(left_side.get("lora_strength", 0.8)))
             except (TypeError, ValueError):
@@ -2680,35 +2722,65 @@ class MainWindow(QMainWindow):
             self._multi_loading = False
         self._load_multi_group(gi)
 
-    def _refresh_multi_lora_choices(self, left_current=None, right_current=None):
-        if not hasattr(self, "multi_left_lora"):
+    def _update_multi_side_lora_buttons(self):
+        for side, name, btn in (
+            ("left", getattr(self, "multi_left_lora_name", ""), getattr(self, "multi_left_lora_btn", None)),
+            ("right", getattr(self, "multi_right_lora_name", ""), getattr(self, "multi_right_lora_btn", None)),
+        ):
+            if btn is None:
+                continue
+            name = str(name or "").strip()
+            btn.setText(name or "（无）")
+            btn.setToolTip(
+                "当前%s角色 LoRA：%s\n点击打开 LoRA 预览选择窗口（带预览图/备注/强度；每侧选 1 个）。"
+                % ("左" if side == "left" else "右", name or "（无）"))
+
+    def choose_multi_side_lora(self, side):
+        if str(self.multi_mode.currentData() or "merged") != "rs":
+            QMessageBox.information(
+                self, "角色 LoRA",
+                "角色 LoRA 只在 RS 区域采样模式生效；请先把布局改成“RS 区域采样（各自角色 LoRA）”。")
             return
         try:
             idx = int(self.model_combo.currentIndex())
+            prof = self.cfg["profiles"][idx]
         except Exception:
-            idx = int(self.cfg.get("profile", 0) or 0)
-        profs = self.cfg.get("profiles") or []
-        prof = profs[idx] if 0 <= idx < len(profs) else {}
+            return
+        lora_dir = profile_lora_dir(prof)
         try:
             names = available_loras(prof)
         except Exception:
             names = []
-        if left_current is None:
-            left_current = str(self.multi_left_lora.currentData() or "")
-        if right_current is None:
-            right_current = str(self.multi_right_lora.currentData() or "")
-        for combo, cur in ((self.multi_left_lora, str(left_current or "")),
-                           (self.multi_right_lora, str(right_current or ""))):
-            combo.blockSignals(True)
-            combo.clear()
-            combo.addItem("（无）", "")
-            for n in names:
-                combo.addItem(n, n)
-            if cur and cur not in names:
-                combo.addItem(cur + "（未找到）", cur)
-            pos = combo.findData(cur)
-            combo.setCurrentIndex(pos if pos >= 0 else 0)
-            combo.blockSignals(False)
+        is_left = (side == "left")
+        cur_name = str(getattr(self, "multi_left_lora_name" if is_left else "multi_right_lora_name", "") or "").strip()
+        spin = self.multi_left_lora_strength if is_left else self.multi_right_lora_strength
+        cur_strength = float(spin.value())
+        selected = [{"name": cur_name, "strength": cur_strength}] if cur_name else []
+        if not names and not selected:
+            QMessageBox.information(
+                self, "没有 LoRA",
+                "当前环境没有找到 LoRA 文件。\n\n把 .safetensors 放到：\n%s\n\n放好后重新点角色的 LoRA 按钮。"
+                % (lora_dir or "（未找到 LoRA 目录）"))
+            return
+        dlg = LoraDialog(self, names, selected, lora_dir, notes=load_lora_notes(), single=True)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        result = dlg.result_loras()
+        name = str(result[0]["name"]).strip() if result else ""
+        strength = float(result[0]["strength"]) if result else cur_strength
+        if is_left:
+            self.multi_left_lora_name = name
+        else:
+            self.multi_right_lora_name = name
+        spin.blockSignals(True)
+        spin.setValue(strength)
+        spin.blockSignals(False)
+        merged = load_lora_notes()
+        merged.update(dlg.result_notes())
+        save_lora_notes({k: v for k, v in merged.items() if v})
+        self._update_multi_side_lora_buttons()
+        self.on_multi_changed()
+        self.save_config()
 
     def _update_multi_mode_ui(self):
         mode = str(self.multi_mode.currentData() or "merged")
@@ -2716,7 +2788,7 @@ class MainWindow(QMainWindow):
         rs = (mode == "rs")
         self.multi_split.setEnabled(regional or rs)
         self.multi_global.setEnabled(regional)
-        for w in (self.multi_left_lora, self.multi_right_lora,
+        for w in (self.multi_left_lora_btn, self.multi_right_lora_btn,
                   self.multi_left_lora_strength, self.multi_right_lora_strength):
             w.setEnabled(rs)
         if rs:
@@ -2756,8 +2828,8 @@ class MainWindow(QMainWindow):
         right["name"] = self.multi_right_name.text().strip() or "角色B"
         left["prompt"] = self.multi_left_prompt.toPlainText().strip()
         right["prompt"] = self.multi_right_prompt.toPlainText().strip()
-        left["lora"] = str(self.multi_left_lora.currentData() or "").strip()
-        right["lora"] = str(self.multi_right_lora.currentData() or "").strip()
+        left["lora"] = str(getattr(self, "multi_left_lora_name", "") or "").strip()
+        right["lora"] = str(getattr(self, "multi_right_lora_name", "") or "").strip()
         left["lora_strength"] = round(float(self.multi_left_lora_strength.value()), 2)
         right["lora_strength"] = round(float(self.multi_right_lora_strength.value()), 2)
         g["left"] = left
@@ -3071,6 +3143,7 @@ class MainWindow(QMainWindow):
         self.save_ui()
         self.projects.append({"name": name, "characters": [
             {"name": "人物1", "prompt": "", "negative": "", "count": 4, "enabled": True}]})
+        self._seed_default_project_loras(name)
         self.pidx = len(self.projects) - 1
         self.cfg["project"] = self.pidx
         self.chars = self.projects[self.pidx]["characters"]
@@ -3099,6 +3172,7 @@ class MainWindow(QMainWindow):
         proj = {"name": name, "kind": "multi", "characters": []}
         proj["multi"] = {"groups": [_new_multi_group()], "active": 0}
         self.projects.append(proj)
+        self._seed_default_project_loras(name)
         self.pidx = len(self.projects) - 1
         self.cfg["project"] = self.pidx
         self.chars = []

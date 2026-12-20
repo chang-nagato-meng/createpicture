@@ -1,5 +1,14 @@
 # 更新记录
 
+## 角色 LoRA 预览弹窗 + 新建项目默认手部 LoRA（2026-12-20 晚）
+
+- 需求：角色 LoRA 下拉只看文件名认不出，改成项目 LoRA 那种带预览图/备注/强度的弹窗；以后新建项目默认开启 `fingers_adjuster_illustrious2.0stable_v1.0` ×0.55 + `highresbodyfix_v1` ×0.55。
+- `LoraDialog` 新增 `single=True` 角色单选模式：标题“选择角色 LoRA（单选）”，勾选新的自动取消旧的，结果最多一个；原项目多选弹窗不变。
+- 双人编辑器左右角色栏：LoRA 下拉框改为按钮（显示当前 LoRA 名称，`（无）` 为空），点击 `choose_multi_side_lora()` 打开预览/备注/强度弹窗；OK 后写回 `left/right.lora`、`lora_strength`、按钮文字，并把备注并入全局备注；仍只在 RS 模式启用、每侧 1 个。移除 `_refresh_multi_lora_choices()` 和左右下拉。
+- 默认 LoRA：`DEFAULT_PROJECT_LORA_SPECS` 定义上述两个 ×0.55；`default_project_loras(prof)` 按当前环境 `available_loras()` 过滤；`_seed_default_project_loras()` 在 `add_char()` / `add_multi_project()` 新项目创建时写入当前 profile 的 `project_loras`；**已有项目保存的 LoRA 记忆不覆盖**。
+- 测试：离屏验证 LoraDialog 单选互斥、新建单人/双人项目默认带两个 ×0.55、侧边按钮经弹窗写入 RS 组并保存；`py_compile` 通过。
+- 部署：PyInstaller 重打包，C/E 同步；旧 exe 备份 `批量生图_old_20261219_39.exe`；`--smoke` 退出 0；哈希 `9FEF94B3265EC47B26F2EED9C76E63192582D94BC1CCDF2F6CAFB7A7EEBBEADB`。
+
 ## 修复 RS 宽高不是 16 的倍数时静默失败（2026-12-20 晚）
 
 - 现象：双人 RS 模式用 `1720×720`、3 张任务每张约 1 秒结束，日志只有“（未返回文件名）”，新生成 0 张。
