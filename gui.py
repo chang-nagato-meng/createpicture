@@ -69,7 +69,7 @@ def parse_seed_input(value):
 
 
 def pick_job_seed(base_seed, job_index):
-    """没有基准 seed 时随机；有则按队列序号递增（job_index 从 1 开始）。"""
+    """没有基准 seed 时随机；有则按本角色/本组第几张递增（job_index 从 1 开始）。"""
     if base_seed is None:
         return random.randint(1, SEED_MAX)
     return (base_seed + (job_index - 1)) % (SEED_MAX + 1)
@@ -436,8 +436,8 @@ def load_base_config():
     cfg.setdefault("sampler_name", "euler_ancestral")
     cfg.setdefault("scheduler", "normal")
     cfg.setdefault("negative", "")
-    cfg.setdefault("seed", "")
     cfg.setdefault("resume", True)
+    cfg.pop("seed", None)  # 旧版全局 seed 已废弃，改为角色/双人组级
     cfg.setdefault("output_dir", "ComfyUI/ComfyUI/output")
     cfg.setdefault("profiles", default_profiles())
     profs = [p for p in cfg["profiles"] if isinstance(p, dict) and p.get("name")]
@@ -481,9 +481,10 @@ def load_base_config():
                     "negative": str(c.get("negative") or ""),
                     "count": max(1, int(c.get("count") or 1)),
                     "enabled": _char_enabled(c),
+                    "seed": str(c.get("seed") or "").strip(),
                 })
             if not characters and not is_multi:
-                characters = [{"name": "人物1", "prompt": "", "negative": "", "count": 4, "enabled": True}]
+                characters = [{"name": "人物1", "prompt": "", "negative": "", "count": 4, "enabled": True, "seed": ""}]
             # IMPORTANT: preserve project-level fields (kind/multi/anything else).
             # Rebuilding only {name, characters} silently downgraded multi projects and dropped enabled flags.
             new_pr = copy.deepcopy(pr)
@@ -505,9 +506,10 @@ def load_base_config():
                     "prompt": str(pr.get("prompt") or pr.get("positive") or ""),
                     "negative": str(pr.get("negative") or ""),
                     "count": max(1, int(pr.get("count") or 1)),
+                    "seed": str(pr.get("seed") or "").strip(),
                 })
             if not characters:
-                characters = [{"name": "人物1", "prompt": "", "negative": "", "count": 4}]
+                characters = [{"name": "人物1", "prompt": "", "negative": "", "count": 4, "seed": ""}]
             projects.append({"name": pname, "characters": characters})
     if "project" not in cfg:
         names = [p["name"] for p in projects]
@@ -585,7 +587,7 @@ def _is_multi_project(proj):
 
 
 MULTI_GROUP_KEYS = ("scene", "negative", "left", "right", "count", "split",
-                    "global_strength", "region_strength", "mode", "compose", "enabled")
+                    "global_strength", "region_strength", "mode", "compose", "enabled", "seed")
 
 
 def _new_multi_group():
@@ -601,6 +603,7 @@ def _new_multi_group():
         "mode": "merged",
         "compose": "auto",
         "enabled": True,
+        "seed": "",
     }
 
 
@@ -642,6 +645,7 @@ def _normalize_multi_group(g):
     else:
         g["compose"] = str(g["compose"]).strip().lower()
     g["enabled"] = bool(g.get("enabled", True))
+    g["seed"] = str(g.get("seed") or "").strip()
     return g
 
 
@@ -740,6 +744,16 @@ class PromptCard(QFrame):
         self.spin.setFixedWidth(80)
         self.spin.valueChanged.connect(lambda v: win.on_card_count_changed(self.index, int(v)))
         head.addWidget(self.spin)
+        head.addSpacing(12)
+        head.addWidget(QLabel("种子："))
+        self.ed_seed = QLineEdit()
+        self.ed_seed.setPlaceholderText("留空=随机")
+        self.ed_seed.setToolTip("这个角色自己的 seed：留空=每张随机；填 0–2147483647 后，本角色第 1 张用该 seed，之后依次 +1；实际 seed 写入图片旁 JSON。")
+        self.ed_seed.setValidator(QIntValidator(0, SEED_MAX, self))
+        self.ed_seed.setText(str(data.get("seed") or ""))
+        self.ed_seed.setClearButtonEnabled(True)
+        self.ed_seed.setFixedWidth(120)
+        head.addWidget(self.ed_seed)
         head.addStretch(1)
         btn_del = QPushButton("删除")
         btn_del.setObjectName("small")
@@ -776,6 +790,7 @@ class PromptCard(QFrame):
             "negative": self.neg_edit.toPlainText().strip(),
             "count": int(self.spin.value()),
             "enabled": bool(self.chk_run.isChecked()),
+            "seed": str(self.ed_seed.text() or "").strip(),
         }
 
     def set_name(self, name):
@@ -1212,7 +1227,6 @@ class GenerateWorker(QThread):
         new_files = []
         completed = True
         project_no = int(cfg.get("project", 0)) + 1
-        seed_base = parse_seed_input(cfg.get("seed"))
         seq_map = {}
         for j in self.jobs:
             sk = (j["pi"], j.get("charname") or ("人物%d" % j["pi"]))
@@ -1234,7 +1248,10 @@ class GenerateWorker(QThread):
                         self.sig_log.emit("[%d/%d] 跳过（已完成） %s 人物%d" % (idx, len(self.jobs), j["char"], j["pi"]))
                         continue
 
-            seed = pick_job_seed(seed_base, idx)
+            seed = j.get("seed")
+            if seed is None:
+                seed = pick_job_seed(None, idx)
+            seed = int(seed)
             if j.get("multi"):
                 graph = auto_gen.build_multi_graph(cfg, j["multi"], seed, j["prefix"])
             else:
@@ -1912,15 +1929,6 @@ class MainWindow(QMainWindow):
         self.sp_cfg = QDoubleSpinBox(); self.sp_cfg.setRange(0.5, 20.0); self.sp_cfg.setSingleStep(0.5)
         self.sp_cfg.setValue(float(self.cfg["cfg"])); self.sp_cfg.setFixedWidth(70)
         top.addWidget(self.sp_cfg)
-        top.addWidget(QLabel("种子"))
-        self.ed_seed = QLineEdit()
-        self.ed_seed.setPlaceholderText("留空=随机")
-        self.ed_seed.setToolTip("留空：每张随机 seed；填写 0–2147483647：固定基准种子，同批多张依次 +1，实际 seed 写入图片旁 JSON。")
-        self.ed_seed.setValidator(QIntValidator(0, SEED_MAX, self))
-        self.ed_seed.setText(str(self.cfg.get("seed") or ""))
-        self.ed_seed.setClearButtonEnabled(True)
-        self.ed_seed.setFixedWidth(110)
-        top.addWidget(self.ed_seed)
         top.addStretch(1)
         self.btn_post = QPushButton("超分")
         self.btn_post.setCheckable(True)
@@ -2412,6 +2420,15 @@ class MainWindow(QMainWindow):
         self.chk_multi_run.setToolTip("勾选=这组双人人物参与生成/队列；取消后保留提示词但不生成")
         self.chk_multi_run.toggled.connect(self.on_multi_run_toggled)
         g_row.addWidget(self.chk_multi_run)
+        g_row.addSpacing(12)
+        g_row.addWidget(QLabel("种子："))
+        self.multi_seed = QLineEdit()
+        self.multi_seed.setPlaceholderText("留空=随机")
+        self.multi_seed.setToolTip("这一组双人图自己的 seed：留空=每张随机；填 0–2147483647 后，本组第 1 张用该 seed，之后依次 +1；实际 seed 写入图片旁 JSON。")
+        self.multi_seed.setValidator(QIntValidator(0, SEED_MAX, self))
+        self.multi_seed.setClearButtonEnabled(True)
+        self.multi_seed.setFixedWidth(120)
+        g_row.addWidget(self.multi_seed)
         g_row.addStretch(1)
         lay.addLayout(g_row)
 
@@ -2513,6 +2530,7 @@ class MainWindow(QMainWindow):
         self.multi_right_name.textChanged.connect(self.on_multi_changed)
         self.multi_left_prompt.textChanged.connect(self.on_multi_changed)
         self.multi_right_prompt.textChanged.connect(self.on_multi_changed)
+        self.multi_seed.textChanged.connect(self.on_multi_changed)
         self.multi_split.valueChanged.connect(self.on_multi_changed)
         self.multi_global.valueChanged.connect(self.on_multi_changed)
         self.multi_mode.currentIndexChanged.connect(self.on_multi_mode_changed)
@@ -2554,6 +2572,7 @@ class MainWindow(QMainWindow):
             self.multi_left_prompt.setPlainText(str((g.get("left") or {}).get("prompt") or ""))
             self.multi_right_prompt.setPlainText(str((g.get("right") or {}).get("prompt") or ""))
             self.multi_count.setValue(int(g.get("count", 1) or 1))
+            self.multi_seed.setText(str(g.get("seed") or ""))
             self.multi_split.setValue(int(round(float(g.get("split", 0.5)) * 100)))
             self.multi_global.setValue(float(g.get("global_strength", 0.8)))
             mode = "regional" if str(g.get("mode") or "merged") == "regional" else "merged"
@@ -2622,6 +2641,7 @@ class MainWindow(QMainWindow):
         g["left"] = left
         g["right"] = right
         g["count"] = int(self.multi_count.value())
+        g["seed"] = str(self.multi_seed.text() or "").strip()
         g["split"] = round(int(self.multi_split.value()) / 100.0, 2)
         g["global_strength"] = round(float(self.multi_global.value()), 2)
         g["region_strength"] = 1.0
@@ -3708,7 +3728,6 @@ class MainWindow(QMainWindow):
         cfg["height"] = int(self.sp_h.value())
         cfg["steps"] = int(self.sp_steps.value())
         cfg["cfg"] = float(self.sp_cfg.value())
-        cfg["seed"] = str(self.ed_seed.text() or "").strip()
         cfg["resume"] = bool(self.chk_resume.isChecked())
         cfg["projects"] = copy.deepcopy(self.projects)
         cfg["project"] = int(self.pidx)
@@ -3725,14 +3744,6 @@ class MainWindow(QMainWindow):
     def start_run(self):
         self._store_current_project_lora()
         cfg = self.collect_config()
-        seed_text = str(cfg.get("seed") or "").strip()
-        seed_base = parse_seed_input(seed_text)
-        if seed_text and seed_base is None:
-            QMessageBox.warning(self, "种子", "种子必须是 0–2147483647 的整数；留空则每张随机。")
-            return False
-        cfg["seed"] = seed_text
-        if seed_base is not None:
-            self.append_log("[种子] 固定基准 %d，同一批依次 +1（实际 seed 写入图旁 JSON）" % seed_base)
         prof = pick_profile(cfg)
         cfg["server"] = prof.get("server", cfg["server"])
         cfg["checkpoint"] = prof.get("checkpoint", cfg["checkpoint"])
@@ -3769,14 +3780,23 @@ class MainWindow(QMainWindow):
                 snap = copy.deepcopy(g)
                 snap["group_index"] = gi
                 snap["group_name"] = charname
+                gseed_text = str(g.get("seed") or "").strip()
+                gseed_base = parse_seed_input(gseed_text)
+                if gseed_text and gseed_base is None:
+                    QMessageBox.warning(self, "种子", "「%s」的种子必须是 0–2147483647 的整数；留空随机。" % charname)
+                    return False
                 for k in range(1, cnt + 1):
+                    job_key = "%s|%s|m%d|%d" % (prof.get("name", ""), pname, gi, k)
+                    if gseed_base is not None:
+                        job_key += "|seed=%d" % gseed_base
                     jobs.append({
-                        "key": "%s|%s|m%d|%d" % (prof.get("name", ""), pname, gi, k),
+                        "key": job_key,
                         "char": pname, "pi": gi, "k": k, "count": cnt,
                         "charname": charname,
                         "prompt": full_prompt, "negative": neg,
                         "prefix": "%s_multi_%02d" % (auto_gen.safe_name(pname), gi),
                         "multi": snap,
+                        "seed": pick_job_seed(gseed_base, k),
                     })
             if not jobs:
                 QMessageBox.warning(
@@ -3792,18 +3812,24 @@ class MainWindow(QMainWindow):
                     continue
                 cnt = max(1, int(ch["count"]))
                 neg = ch["negative"].strip() or cfg["negative"]
+                cname = ch.get("name") or ("人物%d" % i)
+                cseed_text = str(ch.get("seed") or "").strip()
+                cseed_base = parse_seed_input(cseed_text)
+                if cseed_text and cseed_base is None:
+                    QMessageBox.warning(self, "种子", "「%s」的种子必须是 0–2147483647 的整数；留空随机。" % cname)
+                    return False
                 for k in range(1, cnt + 1):
+                    job_key = "%s|%s|%d|%d" % (prof.get("name", ""), pname, i, k)
+                    if cseed_base is not None:
+                        job_key += "|seed=%d" % cseed_base
                     jobs.append({
-                        "key": "%s|%s|%d|%d" % (prof.get("name", ""), pname, i, k),
+                        "key": job_key,
                         "char": pname, "pi": i, "k": k, "count": cnt,
-                        "charname": ch.get("name") or ("人物%d" % i),
+                        "charname": cname,
                         "prompt": ch["prompt"].strip(), "negative": neg,
                         "prefix": "%s_%02d" % (auto_gen.safe_name(pname), i),
+                        "seed": pick_job_seed(cseed_base, k),
                     })
-
-        if seed_base is not None:
-            for j in jobs:
-                j["key"] += "|seed=%d" % seed_base
 
         if not jobs:
             QMessageBox.warning(self, "提示", "没有可生成的内容：请至少填一条正面提示词。")

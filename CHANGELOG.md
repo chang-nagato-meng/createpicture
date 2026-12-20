@@ -1,5 +1,14 @@
 # 更新记录
 
+## 批量生图：种子改为角色级（2026-12-20 晚上）
+
+- 用户反馈：顶部全局 seed 不好用，要求每个角色卡能填自己的 seed，输入框至少能看全 8 位。
+- 界面：去掉顶部全局种子；`PromptCard` 头部「数目」后新增 `种子`（`QLineEdit`，120px，`QIntValidator 0–2147483647`，placeholder `留空=随机`，可清空）；双人项目每组人物行新增组级 `种子`（同样 120px/校验）。
+- 数据：单角色 `characters[].seed`、双人组 `multi.groups[].seed`；旧配置默认空；`load_base_config` 保留/迁移 seed；`PromptCard.data()` / `collect_config` / `_collect_multi_editor` 保存；`load_char`/`_load_multi_group` 恢复。
+- 任务：`start_run` 按角色/组读取 seed；留空随机，填写后第 k 张为 `base + (k-1)`；实际 seed 写入 job 与 sidecar；固定 seed 的 job key 追加 `|seed=N`（每个角色/组分别），换 seed 不会被旧断点跳过；`GenerateWorker` 直接使用 job 里的 seed。
+- 测试：离屏测试卡 seed/双人组 seed/配置读写；模拟队列 A(100, 2 张)→100/101、B(200)→200、C(留空)→随机；`py_compile` 通过。
+- 部署：PyInstaller 重打包，C/E 同步；旧 exe 备份 `批量生图_old_20261219_35.exe`；`--smoke` 退出 0；哈希 `BFCC35A981F5B86B9E585BE3F404DACCA618D157F7CC23BA1D50FABC8D8765FC`。
+
 ## 批量生图：固定种子输入框（2026-12-20 晚上）
 
 - 需求：给 `批量生图` 加 SEED 输入，方便复刻满意图片 / 同 seed 对比。
