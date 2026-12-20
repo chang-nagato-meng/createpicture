@@ -144,6 +144,18 @@ def build_graph(cfg, prompt, negative, seed, prefix):
     return graph
 
 
+def rs_dimensions(width, height):
+    """RS MultiCharacter Sampler requires dimensions divisible by 16 (64–4096)."""
+    def one(v):
+        try:
+            iv = int(v)
+        except (TypeError, ValueError):
+            iv = 1024
+        iv = ((iv + 8) // 16) * 16
+        return max(64, min(4096, iv))
+    return one(width), one(height)
+
+
 def build_rs_multi_graph(cfg, multi, seed, prefix):
     """Two-person graph using RS MultiCharacter Sampler.
 
@@ -172,6 +184,7 @@ def build_rs_multi_graph(cfg, multi, seed, prefix):
         except (TypeError, ValueError):
             return 0.8
 
+    rs_width, rs_height = rs_dimensions(cfg.get("width"), cfg.get("height"))
     prompts = {"character_count": 2}
     for i in range(1, 11):
         prompts["character%d_enable" % i] = True
@@ -220,7 +233,7 @@ def build_rs_multi_graph(cfg, multi, seed, prefix):
                   "character_pipe": ["2", 0],
                   "prompt": scene,
                   "negative_prompt": negative,
-                  "width": cfg["width"], "height": cfg["height"],
+                  "width": rs_width, "height": rs_height,
                   "seed": seed, "steps": cfg["steps"], "cfg": cfg["cfg"],
                   "sampler_name": cfg["sampler_name"], "scheduler": cfg["scheduler"],
                   "autosave": False, "save_format": "PNG", "webp_quality": 90,

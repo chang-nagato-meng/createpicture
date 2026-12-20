@@ -159,7 +159,7 @@ createpicture/
 - **只支持 Windows + NVIDIA**；显存建议 8GB+。4GB 卡可尝试 `--lowvram` 和更低分辨率，但速度/稳定性不保证。
 - **需要先装好 ComfyUI 和模型**；仓库不包含模型、ComfyUI 本体、LoRA 和工作流所需的第三方节点。
 - **模型结构限制**：生成图由 `CheckpointLoaderSimple` + `LoraLoader` + `KSampler` 构建，只支持单检查点 SDXL 风格；**Anima 等 UNet/CLIP/VAE 分离加载的工作流尚未支持**。需要 Anima 的话要加“通用工作流 JSON 导入”或单独适配。
-- **双人项目限制（Phase 2）**：默认“合并提示词”本质仍是单条全局 prompt；RS 区域采样使用 `RSMultiCharacterSampler`，每侧**一个**角色 LoRA，仍需加载独立 LoRA 注意显存/速度（两个不同 LoRA 会分别计算），且身份互串/多手多脚仍不能根治。`左右分区（原生实验）` 用 `ConditioningSetAreaPercentage`，SFW 实测容易裁成特写，默认不推荐。不支持三人以上、强互动/复杂姿势、通用工作流导入；上下叠放构图仅提示或 RS 区域，不保证不重叠/不错位。C 盘 ComfyUI 如未安装 RS 节点，使用 RS 模式会被程序拦截并提示。
+- **双人项目限制（Phase 2）**：默认“合并提示词”本质仍是单条全局 prompt；RS 区域采样使用 `RSMultiCharacterSampler`，每侧**一个**角色 LoRA，仍需加载独立 LoRA 注意显存/速度（两个不同 LoRA 会分别计算），且身份互串/多手多脚仍不能根治；RS 要求宽、高均为 16 的倍数，程序会自动就近取整（如 1720×720 → 1728×720）并在日志提示，sidecar 记录实际尺寸。`左右分区（原生实验）` 用 `ConditioningSetAreaPercentage`，SFW 实测容易裁成特写，默认不推荐。不支持三人以上、强互动/复杂姿势、通用工作流导入；上下叠放构图仅提示或 RS 区域，不保证不重叠/不错位。C 盘 ComfyUI 如未安装 RS 节点，使用 RS 模式会被程序拦截并提示。
 - **没有一键安装器**；首次配置需要手动改 `配置.json`。
 - **不包含 iCloud 自动上传**（旧版功能已移除，图片请手动上传）。
 - 图库/队列/角色栏为单机单用户设计；没有多用户、权限与云同步。

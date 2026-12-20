@@ -293,6 +293,14 @@ def read_image_meta(image_path, projects=None):
     return _normalize_meta({}, image_path, "none", projects)
 
 
+def _rs_dim(v):
+    try:
+        iv = int(v)
+    except (TypeError, ValueError):
+        return None
+    return max(64, min(4096, ((iv + 8) // 16) * 16))
+
+
 def build_run_meta(cfg, job, seed, prompt_id, image_path, profile_name=None):
     """Metadata from the actual run/job snapshot, written by GenerateWorker."""
     project = {
@@ -338,9 +346,14 @@ def build_run_meta(cfg, job, seed, prompt_id, image_path, profile_name=None):
                 continue
             loras.append({"name": lname, "strength": lst, "role": side})
             seen_lora.add((lname, lst))
+    meta_width = cfg.get("width")
+    meta_height = cfg.get("height")
+    if multi and str(multi.get("mode") or "").strip().lower() == "rs":
+        meta_width = _rs_dim(meta_width)
+        meta_height = _rs_dim(meta_height)
     params = {
-        "width": _num(cfg.get("width")),
-        "height": _num(cfg.get("height")),
+        "width": _num(meta_width),
+        "height": _num(meta_height),
         "steps": _num(cfg.get("steps")),
         "cfg": _num(cfg.get("cfg")),
         "sampler_name": str(cfg.get("sampler_name") or "euler_ancestral"),

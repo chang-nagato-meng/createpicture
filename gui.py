@@ -1289,6 +1289,23 @@ class GenerateWorker(QThread):
                 completed = False
                 break
 
+            status = hist.get("status") or {}
+            if str(status.get("status_str") or "").strip().lower() == "error":
+                detail = ""
+                for item in (status.get("messages") or []):
+                    try:
+                        if isinstance(item, (list, tuple)) and len(item) >= 2 and item[0] == "execution_error":
+                            d = item[1] or {}
+                            node = str(d.get("node_type") or d.get("node_id") or "").strip()
+                            msg = str(d.get("exception_message") or "").strip()
+                            detail = ("%s：%s" % (node, msg)) if node else msg
+                            break
+                    except Exception:
+                        pass
+                self.sig_log.emit("[ComfyUI错误] %s" % (detail or "执行失败（看 ComfyUI 日志）"))
+                completed = False
+                break
+
             names = []
             for node_out in hist.get("outputs", {}).values():
                 for img in node_out.get("images", []):
@@ -4042,6 +4059,11 @@ class MainWindow(QMainWindow):
         self.append_log("模型：%s" % prof.get("name", ""))
         self.append_log("项目：%s%s" % (pname, "（双人）" if is_multi else ""))
         self.append_log("出图目录：%s" % target_out)
+        if is_multi and rs_groups:
+            rw, rh = auto_gen.rs_dimensions(cfg.get("width"), cfg.get("height"))
+            if (int(cfg.get("width") or 0), int(cfg.get("height") or 0)) != (rw, rh):
+                self.append_log("[RS] 宽高需为 16 的倍数：%d×%d → 实际按 %d×%d 生成" % (
+                    int(cfg.get("width") or 0), int(cfg.get("height") or 0), rw, rh))
         if is_multi:
             mlog = _multi_config(proj)
             for gi, g in enumerate(mlog.get("groups") or [], 1):

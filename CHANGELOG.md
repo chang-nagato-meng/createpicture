@@ -1,5 +1,14 @@
 # 更新记录
 
+## 修复 RS 宽高不是 16 的倍数时静默失败（2026-12-20 晚）
+
+- 现象：双人 RS 模式用 `1720×720`、3 张任务每张约 1 秒结束，日志只有“（未返回文件名）”，新生成 0 张。
+- 根因：`RSMultiCharacterSampler` 要求宽高均为 16 的倍数；`1720` 不是（720 是），节点在采样前抛 `ValueError: This sampler needs dimensions divisible by 16, from 64 to 4096.`。`GenerateWorker` 之前只看 `outputs`，没把 ComfyUI `status=error` 的异常打出来。
+- 修复：`auto_gen.rs_dimensions()` 将宽高就近取整到 16 的倍数（如 1720×720 → 1728×720；限制 64–4096）；`build_rs_multi_graph()` 使用取整后的尺寸；`start_run` 日志提示取整（`[RS] 宽高需为 16 的倍数…`）；`image_meta.build_run_meta` 的 params 记录实际取整尺寸；`GenerateWorker` 检测 `execution_error` 并在日志打印节点+异常信息，不再静默显示“未返回文件名”。
+- 验证：按项目 [27] 哥伦比亚X木偶实际设置（左 iColumbina、右 Odette、全局 fingers_adjuster + highresbodyfix、25 步、CFG 6.0）用 1728×720 提交，84.51 秒成功出图 `RS_dimfix_1728_00001_.png`；1720/2100 等尺寸取整单测通过。
+- 备注：你窗口里若还是旧 exe，点开始仍会按 1720 报错；需关掉旧窗口后打开新版。另：日志里右角色 LoRA 是 Odette，不是 sandrone_il_v1；如要木偶本人请把右角色 LoRA 改回 `sandrone_il_v1.safetensors`。
+- 部署：PyInstaller 重打包，C/E 同步；旧 exe 备份 `批量生图_old_20261219_38.exe`；用户窗口仍运行旧版，按惯例跳过 `--smoke`；哈希 `9EB0F4ED130007A72F4592F6A18E3D99CEED5175814E7E47207ACC52DA1B8E27`。
+
 ## 双人项目 RS 区域采样 + 左右角色 LoRA（Phase 2，2026-12-20 晚上）
 
 - 需求：双人项目左右角色各自挂 LoRA；姿势随机即可，本轮不接 ControlNet。
