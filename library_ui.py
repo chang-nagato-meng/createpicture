@@ -73,6 +73,7 @@ class ImageViewerDialog(QDialog):
         self._display_scale = 1.0
         self.deleted_paths = []
         self.favorites_changed = False
+        self.detail_path = None
         self._fullscreen = False
         self.setWindowTitle("看图")
         self.resize(1280, 850)
@@ -117,6 +118,10 @@ class ImageViewerDialog(QDialog):
         self.btn_sys = QPushButton("用系统看图器打开")
         self.btn_sys.clicked.connect(self.open_system)
         top.addWidget(self.btn_sys)
+        self.btn_detail = QPushButton("查看详情")
+        self.btn_detail.setToolTip("关闭看图并跳到当前图片的单图详情（Seed / Prompt / LoRA / 参数）")
+        self.btn_detail.clicked.connect(self.request_details)
+        top.addWidget(self.btn_detail)
         self.btn_del = QPushButton("删除")
         self.btn_del.setToolTip("直接删除当前图片（Delete 键）：移到回收站，连同同名 JSON；只删当前这一张；不弹确认")
         self.btn_del.setStyleSheet("color: #d93025; font-weight: bold;")
@@ -144,7 +149,7 @@ class ImageViewerDialog(QDialog):
         self._chrome = [
             self.btn_prev, self.btn_next, self.lbl_pos, self.btn_fit, self.btn_actual,
             self.btn_zoom_in, self.btn_zoom_out, self.btn_full, self.btn_fav, self.btn_sys,
-            self.btn_del, self.btn_close, self.lbl_info,
+            self.btn_detail, self.btn_del, self.btn_close, self.lbl_info,
         ]
         self._toast = QLabel("", self)
         self._toast.setStyleSheet("background-color: rgba(20,20,20,210); color: #fff; padding: 5px 12px; border-radius: 8px;")
@@ -281,6 +286,7 @@ class ImageViewerDialog(QDialog):
             self.btn_zoom_out.setEnabled(False)
             self.btn_del.setEnabled(False)
             self.btn_fav.setEnabled(False)
+            self.btn_detail.setEnabled(False)
             return
         p = self.paths[self.index]
         self.btn_del.setEnabled(True)
@@ -289,6 +295,7 @@ class ImageViewerDialog(QDialog):
         self.btn_next.setEnabled(self.index < len(self.paths) - 1)
         self.btn_sys.setEnabled(True)
         self.btn_fav.setEnabled(True)
+        self.btn_detail.setEnabled(True)
         self._update_fav_ui()
         try:
             meta = image_meta.read_image_meta(p, self.projects)
@@ -343,6 +350,13 @@ class ImageViewerDialog(QDialog):
             self.image_label.resize(pix.size())
             self._display_scale = (pix.width() / w) if w else 1.0
         self._update_header()
+
+    def request_details(self):
+        """Close the viewer and let the library dialog open the single-image details page."""
+        if not self.paths or not (0 <= self.index < len(self.paths)):
+            return
+        self.detail_path = self.paths[self.index]
+        self.accept()
 
     def prev_image(self):
         if self.paths and self.index > 0:
@@ -801,9 +815,6 @@ class ImageLookupDialog(QDialog):
         lay.addWidget(self.table, 1)
 
         r5 = QHBoxLayout()
-        self.btn_view = QPushButton("查看详情")
-        self.btn_view.clicked.connect(self._view_selected)
-        r5.addWidget(self.btn_view)
         self.btn_jump_sel = QPushButton("跳到人物")
         self.btn_jump_sel.clicked.connect(self._jump_selected)
         r5.addWidget(self.btn_jump_sel)
@@ -812,7 +823,7 @@ class ImageLookupDialog(QDialog):
         r5.addWidget(self.btn_open_sel)
         r5.addStretch(1)
         lay.addLayout(r5)
-        for b in (self.btn_view, self.btn_jump_sel, self.btn_open_sel):
+        for b in (self.btn_jump_sel, self.btn_open_sel):
             b.setEnabled(False)
         self.table.itemSelectionChanged.connect(self._update_selection_actions)
         for w in (self.ed_prompt, self.ed_lora, self.ed_seed):
@@ -1013,7 +1024,7 @@ class ImageLookupDialog(QDialog):
         try:
             sm = self.table.selectionModel()
             has = bool(sm and sm.selectedRows())
-            for b in (self.btn_view, self.btn_jump_sel, self.btn_open_sel):
+            for b in (self.btn_jump_sel, self.btn_open_sel):
                 b.setEnabled(has)
         except Exception:
             pass
@@ -1362,7 +1373,10 @@ class ImageLookupDialog(QDialog):
             return
         dlg = ImageViewerDialog(self, paths, idx, projects=self._cfg().get("projects") or [])
         dlg.exec()
-        if dlg.deleted_paths:
+        if getattr(dlg, "detail_path", None):
+            self.inspect_path(dlg.detail_path)
+            self.tabs.setCurrentIndex(0)
+        elif dlg.deleted_paths:
             try:
                 image_library.prune_missing(self.db_path)
             except Exception:
@@ -1430,6 +1444,9 @@ class ImageLookupDialog(QDialog):
         dlg = ImageViewerDialog(self, paths or [p], idx,
                                 projects=self._cfg().get("projects") or [])
         dlg.exec()
+        if getattr(dlg, "detail_path", None):
+            self.inspect_path(dlg.detail_path)
+            self.tabs.setCurrentIndex(0)
         if dlg.deleted_paths or getattr(dlg, "favorites_changed", False):
             try:
                 self.run_search()

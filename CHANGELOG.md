@@ -1,5 +1,13 @@
 # 更新记录
 
+## 看图器“查看详情”跳转 + 删除搜索页旧按钮（2026-12-20 晚上）
+
+- 需求：筛图时在看图器顶栏一键跳到详细信息，方便看 Seed / Prompt 复刻。
+- `library_ui.py`：`ImageViewerDialog` 顶栏在“用系统看图器打开”和“删除”之间新增 `查看详情` 按钮（全屏隐藏）；`detail_path` + `request_details()`（记录当前图路径后 `accept()`）；`open_current_image()` / `_open_selected()` 关闭后检测 `detail_path`，调用 `inspect_path()` 并切到单图详情 tab（Seed/Prompt/LoRA 可复制）。
+- 删除搜索页底部旧的 `查看详情` 按钮及启用逻辑；双击表格行仍进入单图详情。
+- 测试：离屏验证按钮文案/启用/在 `_chrome` 中、点击后 `detail_path` 与 Accepted；`py_compile` 通过。
+- 部署：PyInstaller 重打包，C/E 同步；旧 exe 备份 `批量生图_old_20261219_36.exe`；`--smoke` 退出 0；哈希 `8D267F7CB0E3FAAE2D02CDD5DC94DC216CA25FF3092FE8397EA61426B77D5A06`。
+
 ## 批量生图：种子改为角色级（2026-12-20 晚上）
 
 - 用户反馈：顶部全局 seed 不好用，要求每个角色卡能填自己的 seed，输入框至少能看全 8 位。
