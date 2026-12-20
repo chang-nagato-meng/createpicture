@@ -21,7 +21,7 @@ import time
 import uuid
 
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QMimeData, QLockFile, QPoint
-from PySide6.QtGui import QFont, QPixmap, QDesktopServices, QDrag
+from PySide6.QtGui import QFont, QPixmap, QDesktopServices, QDrag, QIntValidator
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFrame, QHBoxLayout, QFileDialog, QInputDialog, QLabel, QLineEdit,
@@ -50,6 +50,29 @@ auto_gen.STATE_PATH = os.path.join(APP_DIR, "批量进度.json")
 auto_gen.OUTPUT_DIR = os.path.join(APP_DIR, "ComfyUI", "ComfyUI", "output")
 
 CONFIG_PATH = auto_gen.CONFIG_PATH
+
+SEED_MAX = 2 ** 31 - 1
+
+
+def parse_seed_input(value):
+    """空字符串 -> None（随机）；合法整数 -> int；其它 -> None。"""
+    s = str(value if value is not None else "").strip()
+    if not s:
+        return None
+    try:
+        n = int(s)
+    except (TypeError, ValueError):
+        return None
+    if n < 0 or n > SEED_MAX:
+        return None
+    return n
+
+
+def pick_job_seed(base_seed, job_index):
+    """没有基准 seed 时随机；有则按队列序号递增（job_index 从 1 开始）。"""
+    if base_seed is None:
+        return random.randint(1, SEED_MAX)
+    return (base_seed + (job_index - 1)) % (SEED_MAX + 1)
 
 
 def config_backup_dir():
@@ -413,6 +436,7 @@ def load_base_config():
     cfg.setdefault("sampler_name", "euler_ancestral")
     cfg.setdefault("scheduler", "normal")
     cfg.setdefault("negative", "")
+    cfg.setdefault("seed", "")
     cfg.setdefault("resume", True)
     cfg.setdefault("output_dir", "ComfyUI/ComfyUI/output")
     cfg.setdefault("profiles", default_profiles())
@@ -1188,6 +1212,7 @@ class GenerateWorker(QThread):
         new_files = []
         completed = True
         project_no = int(cfg.get("project", 0)) + 1
+        seed_base = parse_seed_input(cfg.get("seed"))
         seq_map = {}
         for j in self.jobs:
             sk = (j["pi"], j.get("charname") or ("人物%d" % j["pi"]))
@@ -1209,7 +1234,7 @@ class GenerateWorker(QThread):
                         self.sig_log.emit("[%d/%d] 跳过（已完成） %s 人物%d" % (idx, len(self.jobs), j["char"], j["pi"]))
                         continue
 
-            seed = random.randint(1, 2 ** 31 - 1)
+            seed = pick_job_seed(seed_base, idx)
             if j.get("multi"):
                 graph = auto_gen.build_multi_graph(cfg, j["multi"], seed, j["prefix"])
             else:
@@ -1887,6 +1912,15 @@ class MainWindow(QMainWindow):
         self.sp_cfg = QDoubleSpinBox(); self.sp_cfg.setRange(0.5, 20.0); self.sp_cfg.setSingleStep(0.5)
         self.sp_cfg.setValue(float(self.cfg["cfg"])); self.sp_cfg.setFixedWidth(70)
         top.addWidget(self.sp_cfg)
+        top.addWidget(QLabel("种子"))
+        self.ed_seed = QLineEdit()
+        self.ed_seed.setPlaceholderText("留空=随机")
+        self.ed_seed.setToolTip("留空：每张随机 seed；填写 0–2147483647：固定基准种子，同批多张依次 +1，实际 seed 写入图片旁 JSON。")
+        self.ed_seed.setValidator(QIntValidator(0, SEED_MAX, self))
+        self.ed_seed.setText(str(self.cfg.get("seed") or ""))
+        self.ed_seed.setClearButtonEnabled(True)
+        self.ed_seed.setFixedWidth(110)
+        top.addWidget(self.ed_seed)
         top.addStretch(1)
         self.btn_post = QPushButton("超分")
         self.btn_post.setCheckable(True)
@@ -3674,6 +3708,7 @@ class MainWindow(QMainWindow):
         cfg["height"] = int(self.sp_h.value())
         cfg["steps"] = int(self.sp_steps.value())
         cfg["cfg"] = float(self.sp_cfg.value())
+        cfg["seed"] = str(self.ed_seed.text() or "").strip()
         cfg["resume"] = bool(self.chk_resume.isChecked())
         cfg["projects"] = copy.deepcopy(self.projects)
         cfg["project"] = int(self.pidx)
@@ -3690,6 +3725,14 @@ class MainWindow(QMainWindow):
     def start_run(self):
         self._store_current_project_lora()
         cfg = self.collect_config()
+        seed_text = str(cfg.get("seed") or "").strip()
+        seed_base = parse_seed_input(seed_text)
+        if seed_text and seed_base is None:
+            QMessageBox.warning(self, "种子", "种子必须是 0–2147483647 的整数；留空则每张随机。")
+            return False
+        cfg["seed"] = seed_text
+        if seed_base is not None:
+            self.append_log("[种子] 固定基准 %d，同一批依次 +1（实际 seed 写入图旁 JSON）" % seed_base)
         prof = pick_profile(cfg)
         cfg["server"] = prof.get("server", cfg["server"])
         cfg["checkpoint"] = prof.get("checkpoint", cfg["checkpoint"])
@@ -3757,6 +3800,10 @@ class MainWindow(QMainWindow):
                         "prompt": ch["prompt"].strip(), "negative": neg,
                         "prefix": "%s_%02d" % (auto_gen.safe_name(pname), i),
                     })
+
+        if seed_base is not None:
+            for j in jobs:
+                j["key"] += "|seed=%d" % seed_base
 
         if not jobs:
             QMessageBox.warning(self, "提示", "没有可生成的内容：请至少填一条正面提示词。")
