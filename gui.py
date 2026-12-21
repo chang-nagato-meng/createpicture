@@ -283,6 +283,54 @@ def default_project_loras(prof):
     return [{"name": n, "strength": s} for n, s in DEFAULT_PROJECT_LORA_SPECS if n in names]
 
 
+def _lora_dict_name(entry):
+    return str((entry or {}).get("name") or "").strip()
+
+
+def ensure_single_default_loras(prof):
+    """Lazily initialize per-profile defaults for single-person projects."""
+    d = prof.get("single_default_loras")
+    if not isinstance(d, list):
+        d = default_project_loras(prof)
+        prof["single_default_loras"] = d
+    cleaned = []
+    for entry in d:
+        if isinstance(entry, dict) and _lora_dict_name(entry):
+            cleaned.append(copy.deepcopy(entry))
+    if len(cleaned) != len(d):
+        prof["single_default_loras"] = cleaned
+    return prof["single_default_loras"]
+
+
+def merge_single_loras(defaults, normals):
+    """Effective LoRA list for a single project: defaults first, then project-only LoRAs."""
+    out = []
+    seen = set()
+    for source in (defaults or [], normals or []):
+        for entry in source:
+            if not isinstance(entry, dict):
+                continue
+            name = _lora_dict_name(entry)
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            out.append(copy.deepcopy(entry))
+    return out
+
+
+def split_single_defaults(loras, defaults):
+    """Project-specific LoRA entries only (used in project_loras for single projects)."""
+    default_names = {_lora_dict_name(x) for x in (defaults or []) if _lora_dict_name(x)}
+    out = []
+    for entry in loras or []:
+        if not isinstance(entry, dict):
+            continue
+        name = _lora_dict_name(entry)
+        if name and name not in default_names:
+            out.append(copy.deepcopy(entry))
+    return out
+
+
 SHARED_ROOT = APP_DIR
 LORA_NOTES_PATH = os.path.join(SHARED_ROOT if os.path.isdir(SHARED_ROOT) else APP_DIR, "LoRA备注.json")
 
@@ -909,10 +957,17 @@ class LoraDragHandle(QLabel):
 
 
 class LoraDialog(QDialog):
-    def __init__(self, parent, names, selected, lora_dir="", notes=None, single=False):
+    def __init__(self, parent, names, selected, lora_dir="", notes=None, single=False,
+                 allow_defaults=False, defaults=None):
         super().__init__(parent)
         self.single = bool(single)
-        self.setWindowTitle("选择角色 LoRA（单选）" if self.single else "选择 LoRA")
+        self.allow_defaults = bool(allow_defaults) and not self.single
+        if self.single:
+            self.setWindowTitle("选择角色 LoRA（单选）")
+        elif self.allow_defaults:
+            self.setWindowTitle("选择 LoRA（单人项目默认）")
+        else:
+            self.setWindowTitle("选择 LoRA")
         self.resize(1000, 620)
         self.setStyleSheet("""
             QCheckBox { font-size: 14px; color: #222; }
@@ -920,6 +975,7 @@ class LoraDialog(QDialog):
             QCheckBox::indicator:checked { background: #2ea44f; border: 1px solid #2ea44f; }
         """)
         self.rows = []
+        self.default_cbs = {}
         self.row_widgets = []
         self._row_info = {}
         self._drag_handle = None
@@ -930,6 +986,7 @@ class LoraDialog(QDialog):
         self._autoscroll.timeout.connect(self._autoscroll_tick)
         self.preview_map = load_lora_previews()
         sel = {}
+        dflt = {}
         note_map = dict(notes or {})
         for l in selected or []:
             n = str(l.get("name") or "").strip()
@@ -940,11 +997,25 @@ class LoraDialog(QDialog):
                     sel[n] = 0.8
                 if str(l.get("note") or "").strip() and not note_map.get(n):
                     note_map[n] = str(l.get("note"))
+        if self.allow_defaults:
+            for l in defaults or []:
+                n = str(l.get("name") or "").strip()
+                if n:
+                    try:
+                        dflt[n] = float(l.get("strength", 0.8))
+                    except (TypeError, ValueError):
+                        dflt[n] = 0.8
+                    if str(l.get("note") or "").strip() and not note_map.get(n):
+                        note_map[n] = str(l.get("note"))
+            sel = {k: v for k, v in sel.items() if k not in dflt}
         if self.single and len(sel) > 1:
             first = next(iter(sel))
             sel = {first: sel[first]}
         all_names = list(names)
         for n in sel:
+            if n not in all_names:
+                all_names.append(n)
+        for n in dflt:
             if n not in all_names:
                 all_names.append(n)
         order = load_lora_order()
@@ -954,6 +1025,9 @@ class LoraDialog(QDialog):
         if self.single:
             tip_text = ("每个角色只选一个 LoRA；勾选新的会自动取消当前选择。可看预览/备注、改强度。\n"
                         "LoRA 目录：" + (lora_dir or "（未找到）"))
+        elif self.allow_defaults:
+            tip_text = ("普通勾选=只在当前单人项目启用；『默认』=所有单人项目默认启用；每行两者只能选一个。"
+                        "可看预览/备注、改强度。\nLoRA 目录：" + (lora_dir or "（未找到）"))
         else:
             tip_text = ("勾选要启用的 LoRA，设强度（建议 0.6–0.9），可填备注（触发词/底模/版本/来源）。触发词要写进人物提示词里。\n"
                         "LoRA 目录：" + (lora_dir or "（未找到）"))
@@ -991,15 +1065,29 @@ class LoraDialog(QDialog):
             cb = QCheckBox(n)
             cb.setChecked(n in sel)
             cb.setStyleSheet("color: #1a7f37; font-weight: bold;" if n in sel else "")
-            cb.toggled.connect(lambda checked, w=cb: self._on_lora_checkbox_toggled(w, checked))
+            cb.toggled.connect(lambda checked, w=cb, nm=n: self._on_normal_lora_toggled(nm, w, checked))
             cb.setToolTip(n if n in known else n + "（未找到文件）")
-            line1.addWidget(cb, 1)
+            if self.allow_defaults:
+                check_row = QHBoxLayout()
+                check_row.setContentsMargins(0, 0, 0, 0)
+                check_row.addWidget(cb)
+                dcb = QCheckBox("默认")
+                dcb.setToolTip("默认勾选：所有单人项目默认启用；与普通勾选只能选一个；不作用于双人项目")
+                dcb.setChecked(n in dflt)
+                dcb.setStyleSheet("color: #1a7f37; font-weight: bold;" if n in dflt else "")
+                dcb.toggled.connect(lambda checked, w=dcb, nm=n: self._on_default_lora_toggled(nm, w, checked))
+                self.default_cbs[n] = dcb
+                check_row.addWidget(dcb)
+                check_row.addStretch(1)
+                line1.addLayout(check_row, 1)
+            else:
+                line1.addWidget(cb, 1)
             line1.addWidget(QLabel("强度"))
             sp = QDoubleSpinBox()
             sp.setRange(0.0, 2.0)
             sp.setSingleStep(0.05)
             sp.setDecimals(2)
-            sp.setValue(sel.get(n, 0.8))
+            sp.setValue(dflt.get(n, sel.get(n, 0.8)))
             sp.setFixedWidth(70)
             line1.addWidget(sp)
             btn_prev = QPushButton("上传预览")
@@ -1154,6 +1242,28 @@ class LoraDialog(QDialog):
         else:
             QMessageBox.information(self, "提示", "这个 LoRA 还没有上传预览图。")
 
+    def _on_normal_lora_toggled(self, name, cb, checked):
+        self._on_lora_checkbox_toggled(cb, checked)
+        if not checked:
+            return
+        dcb = self.default_cbs.get(name)
+        if dcb is not None and dcb.isChecked():
+            dcb.blockSignals(True)
+            dcb.setChecked(False)
+            dcb.setStyleSheet("")
+            dcb.blockSignals(False)
+
+    def _on_default_lora_toggled(self, name, cb, checked):
+        cb.setStyleSheet("color: #1a7f37; font-weight: bold;" if checked else "")
+        if not checked:
+            return
+        for n, ncb, sp, note, thumb in self.rows:
+            if n == name and ncb.isChecked():
+                ncb.blockSignals(True)
+                ncb.setChecked(False)
+                ncb.setStyleSheet("")
+                ncb.blockSignals(False)
+
     def _on_lora_checkbox_toggled(self, cb, checked):
         cb.setStyleSheet("color: #1a7f37; font-weight: bold;" if checked else "")
         if not checked or not self.single:
@@ -1166,12 +1276,38 @@ class LoraDialog(QDialog):
             other.setStyleSheet("")
             other.blockSignals(False)
 
+    def _entry(self, n, sp, note, default=False):
+        d = {"name": n, "strength": round(float(sp.value()), 2),
+             "note": note.text().strip()}
+        if default:
+            d["default"] = True
+        return d
+
+    def result_normal_loras(self):
+        return [self._entry(n, sp, note) for n, cb, sp, note, thumb in self.rows if cb.isChecked()]
+
+    def result_default_loras(self):
+        out = []
+        for n, cb, sp, note, thumb in self.rows:
+            dcb = self.default_cbs.get(n)
+            if dcb is not None and dcb.isChecked():
+                out.append(self._entry(n, sp, note))
+        return out
+
+    def result_active_loras(self):
+        out = []
+        for n, cb, sp, note, thumb in self.rows:
+            dcb = self.default_cbs.get(n)
+            is_default = bool(dcb is not None and dcb.isChecked())
+            if cb.isChecked() or is_default:
+                out.append(self._entry(n, sp, note, default=is_default))
+        return out
+
     def result_loras(self):
         out = []
         for n, cb, sp, note, thumb in self.rows:
             if cb.isChecked():
-                out.append({"name": n, "strength": round(float(sp.value()), 2),
-                            "note": note.text().strip()})
+                out.append(self._entry(n, sp, note))
                 if self.single:
                     break
         return out
@@ -2150,13 +2286,26 @@ class MainWindow(QMainWindow):
         except Exception:
             return ""
 
+    def _project_name_is_multi(self, name):
+        try:
+            for p in self.projects:
+                if str(p.get("name") or "") == str(name or ""):
+                    return _is_multi_project(p)
+        except Exception:
+            pass
+        return False
+
     def _store_project_lora(self, profile_idx, project_name=None):
         try:
             prof = self.cfg["profiles"][int(profile_idx)]
             name = project_name if project_name is not None else self._current_project_name()
             if not name:
                 return
-            prof.setdefault("project_loras", {})[name] = copy.deepcopy(prof.get("loras") or [])
+            loras = copy.deepcopy(prof.get("loras") or [])
+            if not self._project_name_is_multi(name):
+                defaults = ensure_single_default_loras(prof)
+                loras = split_single_defaults(loras, defaults)
+            prof.setdefault("project_loras", {})[name] = loras
         except Exception:
             pass
 
@@ -2178,8 +2327,14 @@ class MainWindow(QMainWindow):
         try:
             prof = self.cfg["profiles"][int(profile_idx)]
             name = project_name if project_name is not None else self._current_project_name()
-            store = prof.get("project_loras") or {}
-            prof["loras"] = copy.deepcopy(store.get(name, []))
+            store = prof.setdefault("project_loras", {})
+            if self._project_name_is_multi(name):
+                prof["loras"] = copy.deepcopy(store.get(name, []))
+            else:
+                defaults = ensure_single_default_loras(prof)
+                normal = split_single_defaults(store.get(name, []), defaults)
+                store[name] = normal
+                prof["loras"] = merge_single_loras(defaults, normal)
         except Exception:
             pass
 
@@ -2191,10 +2346,16 @@ class MainWindow(QMainWindow):
             if not name:
                 return
             store = prof.setdefault("project_loras", {})
-            if name in store:
-                prof["loras"] = copy.deepcopy(store[name])
+            if self._project_name_is_multi(name):
+                if name in store:
+                    prof["loras"] = copy.deepcopy(store[name])
+                else:
+                    store[name] = copy.deepcopy(prof.get("loras") or [])
             else:
-                store[name] = copy.deepcopy(prof.get("loras") or [])
+                defaults = ensure_single_default_loras(prof)
+                normal = split_single_defaults(store.get(name, []), defaults)
+                store[name] = normal
+                prof["loras"] = merge_single_loras(defaults, normal)
         except Exception:
             pass
 
@@ -2203,15 +2364,45 @@ class MainWindow(QMainWindow):
         prof = self.cfg["profiles"][idx]
         lora_dir = profile_lora_dir(prof)
         names = available_loras(prof)
-        selected = prof.get("loras") or []
-        if not names and not selected:
+        is_multi = bool(0 <= self.pidx < len(self.projects) and _is_multi_project(self.projects[self.pidx]))
+        if is_multi:
+            selected = prof.get("loras") or []
+            if not names and not selected:
+                QMessageBox.information(
+                    self, "没有 LoRA",
+                    "当前环境没有找到 LoRA 文件。\n\n把 .safetensors 放到：\n%s\n\n放好后重新点「选择...」。" % (lora_dir or "（未找到 LoRA 目录）"))
+                return
+            dlg = LoraDialog(self, names, selected, lora_dir, notes=load_lora_notes())
+            if dlg.exec() == QDialog.Accepted:
+                prof["loras"] = dlg.result_loras()
+                merged = load_lora_notes()
+                merged.update(dlg.result_notes())
+                save_lora_notes({k: v for k, v in merged.items() if v})
+                self.update_lora_label()
+                self.save_config()
+                self.refresh_queue_list()
+            return
+
+        name = self._current_project_name()
+        defaults = ensure_single_default_loras(prof)
+        store = prof.setdefault("project_loras", {})
+        normal = split_single_defaults(store.get(name, []), defaults)
+        if not names and not normal and not defaults:
             QMessageBox.information(
                 self, "没有 LoRA",
                 "当前环境没有找到 LoRA 文件。\n\n把 .safetensors 放到：\n%s\n\n放好后重新点「选择...」。" % (lora_dir or "（未找到 LoRA 目录）"))
             return
-        dlg = LoraDialog(self, names, selected, lora_dir, notes=load_lora_notes())
+        dlg = LoraDialog(self, names, normal, lora_dir, notes=load_lora_notes(),
+                         allow_defaults=True, defaults=defaults)
         if dlg.exec() == QDialog.Accepted:
-            prof["loras"] = dlg.result_loras()
+            active = dlg.result_active_loras()
+            defaults_new = dlg.result_default_loras()
+            normal_new = dlg.result_normal_loras()
+            prof["single_default_loras"] = defaults_new
+            store[name] = normal_new
+            for entry in active:
+                entry.pop("default", None)
+            prof["loras"] = active
             merged = load_lora_notes()
             merged.update(dlg.result_notes())
             save_lora_notes({k: v for k, v in merged.items() if v})
@@ -3143,7 +3334,6 @@ class MainWindow(QMainWindow):
         self.save_ui()
         self.projects.append({"name": name, "characters": [
             {"name": "人物1", "prompt": "", "negative": "", "count": 4, "enabled": True}]})
-        self._seed_default_project_loras(name)
         self.pidx = len(self.projects) - 1
         self.cfg["project"] = self.pidx
         self.chars = self.projects[self.pidx]["characters"]
@@ -3572,9 +3762,16 @@ class MainWindow(QMainWindow):
         try:
             prof = self.cfg["profiles"][int(self.model_combo.currentIndex())]
             store = prof.get("project_loras") or {}
-            loras = store.get(project_name)
-            if loras is None and project_name == self._current_project_name():
-                loras = prof.get("loras") or []
+            if self._project_name_is_multi(project_name):
+                loras = store.get(project_name)
+                if loras is None and project_name == self._current_project_name():
+                    loras = prof.get("loras") or []
+            else:
+                defaults = ensure_single_default_loras(prof)
+                normal = store.get(project_name)
+                if normal is None and project_name == self._current_project_name():
+                    normal = split_single_defaults(prof.get("loras") or [], defaults)
+                loras = merge_single_loras(defaults, normal or [])
             names = []
             for l in (loras or []):
                 n = str(l.get("name") or "")

@@ -1,5 +1,14 @@
 # 更新记录
 
+## 单人项目 LoRA 默认勾选（2026-12-22）
+
+- 需求：给 LoRA 加“默认勾选”，只用于单人项目的项目级 LoRA，不碰双人；默认勾选放在普通勾选框旁边，绿色=默认选中、白色=未选中；默认与普通每行只能选一个。
+- `LoraDialog` 新增 `allow_defaults` + `defaults`：只在单人项目打开项目级 LoRA 时显示「默认」框；勾选新的会取消对应普通框，勾普通会取消对应默认框；普通与默认互斥；双人项目和角色 LoRA 弹窗不显示、不修改默认。
+- 单人默认 LoRA 存在 `profiles[i].single_default_loras`；初始为 `fingers_adjuster_illustrious2.0stable_v1.0` ×0.55 + `highresbodyfix_v1` ×0.55（当前环境存在时，可改）。单人项目 `project_loras` 只存普通项，加载时 `ensure_single_default_loras()` + `merge_single_loras()` 合并生效；旧单人项目里混在普通列表的默认项会迁移出去。双人项目 `project_loras` 存全部、不合并单人默认，行为保持原样。
+- `choose_loras()` 按单人/双人分流；`_load_project_lora` / `_store_project_lora` / `_ensure_project_lora_state` / `_queue_lora_text` 同步；单人默认项出现在去重后的生效列表和队列摘要里。
+- 测试：离屏验证默认/普通互斥与结果拆分、旧单人项目迁移、单人新建项目默认生效、双人弹窗不显示默认且单/双数据互不影响；`py_compile` 通过。
+- 部署：PyInstaller 重打包，C/E 同步；旧 exe 备份 `批量生图_old_20261219_40.exe`；`--smoke` 退出 0；哈希 `D13FCAF8341ABCD5BA772CAA985D4CBAD229ACA61E19BF62DC9B3ADACAAA0540`。
+
 ## 角色 LoRA 预览弹窗 + 新建项目默认手部 LoRA（2026-12-20 晚）
 
 - 需求：角色 LoRA 下拉只看文件名认不出，改成项目 LoRA 那种带预览图/备注/强度的弹窗；以后新建项目默认开启 `fingers_adjuster_illustrious2.0stable_v1.0` ×0.55 + `highresbodyfix_v1` ×0.55。

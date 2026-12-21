@@ -50,8 +50,8 @@ createpicture 使用说明（公开版）
 四、LoRA
 ---------
 - 每个环境（profile）有自己的 LoRA 目录/可用列表。
-- LoRA 选择按“环境 + 项目”记忆：切项目、切环境自动恢复各自上次的组合。新建项目默认开启 `fingers_adjuster_illustrious2.0stable_v1.0` ×0.55 和 `highresbodyfix_v1` ×0.55（当前环境有这两个文件时）；已有项目保留原来的 LoRA 记忆，不覆盖。
-- 每个项目第一次切过去 LoRA 为空，选一次后记住；队列行会显示当前环境该项目记住的 LoRA。
+- LoRA 选择按“环境 + 项目”记忆：切项目、切环境自动恢复各自上次的组合。单人项目的项目级 LoRA 弹窗新增「默认」框：绿色=默认选中，白色=未选中；默认项对所有单人项目生效，普通勾选只对当前单人项目生效；每行默认和普通只能选一个。初始默认是 `fingers_adjuster_illustrious2.0stable_v1.0` ×0.55 + `highresbodyfix_v1` ×0.55（当前环境有这两个文件时），可在弹窗改；双人项目不显示默认框，LoRA 逻辑不变。
+- 每个项目切过去会加载当前环境的 LoRA 记忆；新项目按默认/当前环境规则初始化，选一次后记住；队列行会显示当前环境该项目生效的 LoRA（单人项目会合并默认项）。
 - 支持多个 LoRA 叠加、强度、备注、预览缩略图。
 - 拖动每行左侧的 ≡ 手柄可调整 LoRA 顺序；顺序保存在本地 LoRA整理.json，下次打开保留；勾选的 LoRA 会按这个顺序写入生成配置。
 
@@ -163,7 +163,7 @@ createpicture 使用说明（公开版）
    - 改动立即保存并刷新队列行；主编辑器当前人物组同步；场景/prompt/构图仍在主编辑器改。
    - 单人项目点行仍显示“项目角色”（角色张数/是否参与）；不再需要切到双人主编辑器一组组改。
 6. 构图：双人编辑器有“构图：自动 / 左右并排 / 上下叠放”。合并模式下是追加构图提示；分区实验/RS 模式下是切换左右/上下轴（RS 的左右/上下框，左区占比变成左/上占比）。上下叠放 SFW 实测能出上下关系，但一张出现重叠/错位，不保证；建议偏竖画布、明确姿势、多挑图。
-7. 手部/肢体 LoRA：新建项目默认带 `fingers_adjuster_illustrious2.0stable_v1.0` ×0.55 + `highresbodyfix_v1` ×0.55（当前环境有文件时）；已有项目保留各自记忆。E 盘 loras 已有 3 个（ComfyUI 已识别）：
+7. 手部/肢体 LoRA：项目级 LoRA 可在上方 LoRA 弹窗里改；单人项目的默认勾选见第四章，双人项目不显示默认框。E 盘 loras 已有 3 个（ComfyUI 已识别）：
    - Better-Hands-IL（触发词 hand，建议 0.55–0.7；SFW 实测手部正常）
    - fingers_adjuster_illustrious2.0stable_v1.0（Fingers adjusters 2.0；建议 0.5–0.8；WAI v17 基座是 Illustrious 0.1，2.0 版兼容性需实测；手型怪可换 0.1 版）
    - highresbodyfix_v1（Better Anatomy at High Resolutions；建议 0.5–0.7；Noob 系高分辨率人体修正，可能改画风；配合较高分辨率用）
