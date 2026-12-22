@@ -1376,6 +1376,7 @@ class ClickableCheckBox(QCheckBox):
 class GenerateWorker(QThread):
     sig_log = Signal(str)
     sig_progress = Signal(int, int)
+    sig_job_seconds = Signal(float)
     sig_done = Signal(bool, list)
 
     def __init__(self, cfg, state, jobs, stop_event, comfy_out, target_out):
@@ -1536,10 +1537,12 @@ class GenerateWorker(QThread):
                 except Exception:
                     pass
 
+            dur = time.time() - t0
+            self.sig_job_seconds.emit(dur)
             self.sig_progress.emit(idx, len(self.jobs))
             self.sig_log.emit("[%d/%d] %s 人物%d 第%d/%d张  %.1fs  %s" % (
                 idx, len(self.jobs), j["char"], j["pi"], j["k"], j["count"],
-                time.time() - t0, ", ".join(final_names) or "(未返回文件名)"))
+                dur, ", ".join(final_names) or "(未返回文件名)"))
 
         self.sig_done.emit(completed, new_files)
 
@@ -2036,6 +2039,14 @@ class MainWindow(QMainWindow):
         self._queue_last_done = 0
         self._queue_last_total = 0
         self._multi_loading = False
+        self._run_started_at = None
+        self._run_finished_at = None
+        self._run_total_jobs = 0
+        self._run_done_jobs = 0
+        self._run_job_times = []
+        self._eta_timer = QTimer(self)
+        self._eta_timer.setInterval(1000)
+        self._eta_timer.timeout.connect(self._update_eta_label)
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -2248,6 +2259,11 @@ class MainWindow(QMainWindow):
         self.lbl_status = QLabel("就绪")
         self.lbl_status.setMinimumWidth(110)
         run_row.addWidget(self.lbl_status)
+        self.lbl_eta = QLabel("")
+        self.lbl_eta.setMinimumWidth(250)
+        self.lbl_eta.setStyleSheet("color: #555;")
+        self.lbl_eta.setToolTip("本次生成：已进行时间 / 按本次已完成图片的平均耗时估算的剩余时间（不使用历史总平均）")
+        run_row.addWidget(self.lbl_eta)
         root.addLayout(run_row)
 
         self.log_edit = QPlainTextEdit()
@@ -4366,13 +4382,77 @@ class MainWindow(QMainWindow):
 
         self.worker = GenerateWorker(cfg, state, jobs, self.stop_event, comfy_out, target_out)
         self.worker.sig_log.connect(self.append_log)
+        self.worker.sig_job_seconds.connect(self._on_job_seconds)
         self.worker.sig_progress.connect(self.on_progress)
         self.worker.sig_done.connect(self.on_generated)
+        self._reset_run_eta(len(jobs))
         self.worker.start()
         return True
 
+    @staticmethod
+    def _fmt_eta_duration(seconds):
+        secs = max(0, int(round(float(seconds or 0))))
+        if secs < 3600:
+            return "%02d:%02d" % (secs // 60, secs % 60)
+        days, rem = divmod(secs, 86400)
+        hours, rem = divmod(rem, 3600)
+        mins, rest = divmod(rem, 60)
+        return "%d天 %d小时 %d分钟 %d秒" % (days, hours, mins, rest)
+
+    def _reset_run_eta(self, total_jobs):
+        self._run_started_at = time.time()
+        self._run_finished_at = None
+        self._run_total_jobs = int(total_jobs or 0)
+        self._run_done_jobs = 0
+        self._run_job_times = []
+        self._eta_timer.start()
+        self._update_eta_label()
+
+    def _on_job_seconds(self, seconds):
+        try:
+            sec = float(seconds)
+            if sec > 0:
+                self._run_job_times.append(sec)
+        except (TypeError, ValueError):
+            pass
+        self._update_eta_label()
+
+    def _update_eta_label(self):
+        try:
+            if self._run_started_at is None:
+                self.lbl_eta.setText("")
+                return
+            now = self._run_finished_at if self._run_finished_at is not None else time.time()
+            elapsed = max(0.0, now - self._run_started_at)
+            total = max(0, int(self._run_total_jobs or 0))
+            done = max(0, min(total, int(self._run_done_jobs or 0)))
+            remaining = max(0, total - done)
+            avg = (sum(self._run_job_times) / len(self._run_job_times)) if self._run_job_times else None
+            elapsed_txt = self._fmt_eta_duration(elapsed)
+            if self._run_finished_at is not None:
+                if remaining <= 0:
+                    remain_txt = self._fmt_eta_duration(0)
+                else:
+                    remain_txt = "已停止"
+            elif avg is None:
+                remain_txt = "计算中…"
+            else:
+                remain_txt = self._fmt_eta_duration(remaining * avg)
+            self.lbl_eta.setText("已进行 %s / 还剩 %s" % (elapsed_txt, remain_txt))
+        except Exception:
+            pass
+
+    def _finish_run_eta(self):
+        if self._run_started_at is None:
+            return
+        self._run_finished_at = time.time()
+        self._eta_timer.stop()
+        self._update_eta_label()
+
     def on_progress(self, idx, total):
         self.progress.setValue(idx)
+        self._run_done_jobs = int(idx)
+        self._update_eta_label()
         self.lbl_status.setText("生成中 %d/%d" % (idx, total))
         self.update_stats_label()
         if getattr(self, "queue_running", False):
@@ -4393,6 +4473,7 @@ class MainWindow(QMainWindow):
             removed = self.clear_project_progress(prof_name, proj_name)
             self.append_log("—— 已清除本项目断点 %d 条；下次将按当前提示词/LoRA 从头跑 ——" % removed)
             completed = False
+        self._finish_run_eta()
         self.lbl_status.setText("生成完成" if completed else "已停止")
         self.append_log("—— 生成结束，新生成 %d 张 ——" % len(files))
         self.btn_stop.setEnabled(False)

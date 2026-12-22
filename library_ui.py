@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """查图 / 图库 UI: drag an image to inspect it, or search the SQLite image index."""
 import os
+import random
 import sys
 import time
 
@@ -16,7 +17,7 @@ from PySide6.QtGui import QDesktopServices, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
     QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox,
-    QPlainTextEdit, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem,
+    QDoubleSpinBox, QPlainTextEdit, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem,
     QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -132,6 +133,31 @@ class ImageViewerDialog(QDialog):
         top.addWidget(self.btn_close)
         root.addLayout(top)
 
+        play_row = QHBoxLayout()
+        self.btn_autoplay = QPushButton("▶ 自动播放")
+        self.btn_autoplay.setToolTip("自动播放（默认向下一张）；小键盘 7 向上一张播放、9 向下一张播放；播放中按 7 或 9 停止")
+        self.btn_autoplay.clicked.connect(self.toggle_auto_play)
+        play_row.addWidget(self.btn_autoplay)
+        self.lbl_autoplay = QLabel("播放间隔：")
+        play_row.addWidget(self.lbl_autoplay)
+        self.spin_autoplay = QDoubleSpinBox()
+        self.spin_autoplay.setRange(0.2, 3600.0)
+        self.spin_autoplay.setDecimals(1)
+        self.spin_autoplay.setSingleStep(0.5)
+        self.spin_autoplay.setValue(3.0)
+        self.spin_autoplay.setSuffix(" 秒")
+        self.spin_autoplay.setFixedWidth(90)
+        self.spin_autoplay.setToolTip("自动播放时每张停留多少秒（默认 3.0 秒）")
+        self.spin_autoplay.valueChanged.connect(self._on_autoplay_interval_changed)
+        play_row.addWidget(self.spin_autoplay)
+        play_row.addStretch(1)
+        root.addLayout(play_row)
+        self._autoplay_active = False
+        self._autoplay_dir = 1
+        self._autoplay_timer = QTimer(self)
+        self._autoplay_timer.timeout.connect(self._autoplay_tick)
+        self._set_autoplay_interval()
+
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(False)
         self.scroll.setAlignment(Qt.AlignCenter)
@@ -141,7 +167,6 @@ class ImageViewerDialog(QDialog):
         self.image_label.setAlignment(Qt.AlignCenter)
         self.image_label.setStyleSheet("background: #000;")
         self.scroll.setWidget(self.image_label)
-        self.image_label.installEventFilter(self)
         root.addWidget(self.scroll, 1)
         self.lbl_info = QLabel("")
         self.lbl_info.setWordWrap(True)
@@ -149,7 +174,8 @@ class ImageViewerDialog(QDialog):
         self._chrome = [
             self.btn_prev, self.btn_next, self.lbl_pos, self.btn_fit, self.btn_actual,
             self.btn_zoom_in, self.btn_zoom_out, self.btn_full, self.btn_fav, self.btn_sys,
-            self.btn_detail, self.btn_del, self.btn_close, self.lbl_info,
+            self.btn_detail, self.btn_del, self.btn_close, self.btn_autoplay,
+            self.lbl_autoplay, self.spin_autoplay, self.lbl_info,
         ]
         self._toast = QLabel("", self)
         self._toast.setStyleSheet("background-color: rgba(20,20,20,210); color: #fff; padding: 5px 12px; border-radius: 8px;")
@@ -191,10 +217,112 @@ class ImageViewerDialog(QDialog):
         except Exception:
             pass
         self._sc_del.activated.connect(self.delete_current)
+        self.finished.connect(lambda _=None: self.stop_auto_play())
+        self._update_autoplay_button()
+        # Filter keys on the dialog and all its children so numpad 7/9 stops
+        # playback even when focus is inside the interval spinbox.
+        self.installEventFilter(self)
+        for _w in self.findChildren(QWidget):
+            _w.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        try:
+            if self.isVisible() and event.type() == QEvent.KeyPress:
+                own = (obj is self)
+                if not own and isinstance(obj, QWidget):
+                    own = self.isAncestorOf(obj)
+                if own and (event.modifiers() & Qt.KeypadModifier):
+                    key = event.key()
+                    if key in (Qt.Key_7, Qt.Key_Home, Qt.Key_9, Qt.Key_PageUp):
+                        # NumLock off: 7/9 arrive as Home/PageUp; NumLock on: Key_7/Key_9.
+                        self._numpad_autoplay(-1 if key in (Qt.Key_7, Qt.Key_Home) else 1)
+                        event.accept()
+                        return True
+        except Exception:
+            pass
+        return super().eventFilter(obj, event)
+
+    def _set_autoplay_interval(self):
+        try:
+            ms = int(round(float(self.spin_autoplay.value()) * 1000))
+            self._autoplay_timer.setInterval(max(200, ms))
+        except Exception:
+            pass
+
+    def _on_autoplay_interval_changed(self, *args):
+        self._set_autoplay_interval()
+
+    def _update_autoplay_button(self):
+        if self._autoplay_active:
+            arrow = "向左/上一张" if self._autoplay_dir < 0 else "向右/下一张"
+            self.btn_autoplay.setText("■ 停止播放")
+            self.btn_autoplay.setToolTip("正在自动播放（%s）；再点停止；小键盘 7 或 9 任意按一次也可停止" % arrow)
+        else:
+            self.btn_autoplay.setText("▶ 自动播放")
+            self.btn_autoplay.setToolTip("自动播放（默认向下一张）；小键盘 7 向上一张播放、9 向下一张播放；播放中按 7 或 9 停止")
+
+    def toggle_auto_play(self):
+        if self._autoplay_active:
+            self.stop_auto_play()
+        else:
+            self.start_auto_play(1)
+
+    def _numpad_autoplay(self, direction):
+        if self._autoplay_active:
+            self.stop_auto_play()
+        else:
+            self.start_auto_play(direction)
+
+    def start_auto_play(self, direction=1):
+        if not self.paths:
+            return
+        direction = 1 if direction >= 0 else -1
+        if direction > 0 and self.index >= len(self.paths) - 1:
+            self._show_toast("已经是最后一张")
+            return
+        if direction < 0 and self.index <= 0:
+            self._show_toast("已经是第一张")
+            return
+        self._autoplay_dir = direction
+        self._autoplay_active = True
+        self._set_autoplay_interval()
+        self._autoplay_timer.start()
+        self._update_autoplay_button()
+        self.setFocus(Qt.OtherFocusReason)
+
+    def stop_auto_play(self):
+        try:
+            self._autoplay_timer.stop()
+        except Exception:
+            pass
+        self._autoplay_active = False
+        self._update_autoplay_button()
+
+    def _autoplay_tick(self):
+        if not self._autoplay_active:
+            return
+        if self._autoplay_dir > 0:
+            if self.paths and self.index < len(self.paths) - 1:
+                self.next_image()
+            if not self.paths or self.index >= len(self.paths) - 1:
+                self.stop_auto_play()
+        else:
+            if self.paths and self.index > 0:
+                self.prev_image()
+            if not self.paths or self.index <= 0:
+                self.stop_auto_play()
 
     def keyPressEvent(self, event):
         key = event.key()
         numpad = bool(event.modifiers() & Qt.KeypadModifier)
+        if numpad and key in (Qt.Key_7, Qt.Key_Home):
+            self._numpad_autoplay(-1)
+            event.accept()
+            return
+        if numpad and key in (Qt.Key_9, Qt.Key_PageUp):
+            self._numpad_autoplay(1)
+            event.accept()
+            return
         if key == Qt.Key_Left:
             self._key_left(numpad)
         elif key == Qt.Key_Right:
@@ -287,6 +415,9 @@ class ImageViewerDialog(QDialog):
             self.btn_del.setEnabled(False)
             self.btn_fav.setEnabled(False)
             self.btn_detail.setEnabled(False)
+            self.stop_auto_play()
+            self.btn_autoplay.setEnabled(False)
+            self.spin_autoplay.setEnabled(False)
             return
         p = self.paths[self.index]
         self.btn_del.setEnabled(True)
@@ -296,6 +427,8 @@ class ImageViewerDialog(QDialog):
         self.btn_sys.setEnabled(True)
         self.btn_fav.setEnabled(True)
         self.btn_detail.setEnabled(True)
+        self.btn_autoplay.setEnabled(True)
+        self.spin_autoplay.setEnabled(True)
         self._update_fav_ui()
         try:
             meta = image_meta.read_image_meta(p, self.projects)
@@ -759,6 +892,10 @@ class ImageLookupDialog(QDialog):
         self.chk_fav.toggled.connect(lambda *_: self.run_search())
         r3.addWidget(self.chk_fav)
         r3.addStretch(1)
+        self.chk_random = QCheckBox("随机排序")
+        self.chk_random.setToolTip("勾选后随机打乱当前筛选结果；取消后按上方排序（默认时间最新在前）")
+        self.chk_random.toggled.connect(self._on_random_sort_toggled)
+        r3.addWidget(self.chk_random)
         lay.addLayout(r3)
 
         r4 = QHBoxLayout()
@@ -915,6 +1052,13 @@ class ImageLookupDialog(QDialog):
             if tuple(self._resolution_filter) not in known:
                 self._resolution_filter = None
         self._update_resolution_button()
+
+    def _on_random_sort_toggled(self, checked):
+        try:
+            self.cmb_sort.setEnabled(not checked)
+        except Exception:
+            pass
+        self.run_search()
 
     def _resolution_label(self):
         f = getattr(self, "_resolution_filter", None)
@@ -1151,6 +1295,9 @@ class ImageLookupDialog(QDialog):
         if only_fav:
             results = [r for r in results
                        if image_library.favorite_key(r.get("path")) in fav_keys]
+        random_sort = bool(getattr(self, "chk_random", None) is not None and self.chk_random.isChecked())
+        if random_sort:
+            random.shuffle(results)
         self.results = results
         self.table.setUpdatesEnabled(False)
         self.table.clearSelection()
@@ -1191,12 +1338,14 @@ class ImageLookupDialog(QDialog):
         self._update_selection_actions()
         total = image_library.index_stats(self.db_path).get("total", 0)
         only_fav_txt = "（仅收藏）" if only_fav else ""
+        order_txt = "；已随机排序" if random_sort else ""
         if has_criteria:
-            self.lbl_results.setText("找到 %d 张%s，全部显示（索引图库 %d 张；有超分版的原图已折叠）" % (
-                len(results), only_fav_txt, total))
+            self.lbl_results.setText("找到 %d 张%s，全部显示（索引图库 %d 张；有超分版的原图已折叠%s）" % (
+                len(results), only_fav_txt, total, order_txt))
         else:
-            self.lbl_results.setText("共 %d 张%s，全部显示（索引图库 %d 张；有超分版的原图已折叠；已按当前排序）" % (
-                len(results), only_fav_txt, total))
+            self.lbl_results.setText("共 %d 张%s，全部显示（索引图库 %d 张；有超分版的原图已折叠；%s）" % (
+                len(results), only_fav_txt, total,
+                "已随机排序" if random_sort else "已按当前排序"))
 
     def clear_search(self):
         self.ed_prompt.clear()
