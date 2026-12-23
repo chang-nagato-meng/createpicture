@@ -302,6 +302,9 @@ def default_roots(cfg=None):
     if cfg is None:
         cfg = load_config()
     dirs = []
+    # Extra user-managed galleries (e.g. 02_图片 after desktop cleanup).
+    for d in (cfg.get("library_extra_dirs") or []):
+        _add_root(dirs, d)
     _add_root(dirs, cfg.get("custom_output_dir"), parent=True)
     _add_root(dirs, cfg.get("output_dir"), parent=True)
     for prof in (cfg.get("profiles") or []):
