@@ -7,14 +7,15 @@ createpicture 使用说明（公开版）
 更新记录：CHANGELOG.md
 
 本工具是本地 ComfyUI 的批量出图前端；仓库不含模型、ComfyUI 本体、图片或私有提示词。
-当前支持单检查点 SDXL / Illustrious（CheckpointLoaderSimple）以及 Anima Base v1.0（UNET + Qwen CLIP + Qwen VAE 分离加载）；不导入任意工作流 JSON。
-当前版本：2026-12-23（Anima Base v1.0 支持、LoRA 按模型分类；生成倒计时、看图器自动播放、图库随机排序）。
+当前支持单检查点 SDXL / Illustrious（CheckpointLoaderSimple）、Anima Base v1.0（UNET + Qwen CLIP + Qwen VAE）以及 Krea 2 Turbo / Cat Tower（UNET + Qwen3-VL 4B + Qwen VAE）；不导入任意工作流 JSON。
+当前版本：2026-12-23 晚（Krea 2 双模型、LoRA 按模型三类隔离、显存卸载启动模式、每步 ETA、预设分辨率；保留 Anima、生成倒计时、看图器自动播放、图库随机排序等）。
 
 一、准备
 --------
 1. 安装 ComfyUI Windows 便携版（NVIDIA），解压到 <仓库目录>\ComfyUI\。
 2. 把 SDXL 检查点放进 ComfyUI\ComfyUI\models\checkpoints\。
    如需 Anima：把 anima-base-v1.0.safetensors 放到 models\diffusion_models\，qwen_3_06b_base.safetensors 放到 models\text_encoders\，qwen_image_vae.safetensors 放到 models\vae\；Anima LoRA 放到 models\loras\。
+   如需 Krea 2：把 krea2_turbo_fp8.safetensors（官方 Turbo 13G）或 krea2_cat_tower_turbo_int4_convrot_v1.0.safetensors（Cat Tower 8G 量化）放到 models\diffusion_models\，qwen3vl_4b_fp8_scaled.safetensors 放到 models\text_encoders\，qwen_image_vae.safetensors 放到 models\vae\；Krea2 LoRA 放到 models\loras\。
 3. 复制“配置.example.json”为“配置.json”，按本机修改：
    - profiles[].server / checkpoint / comfy_output / output_dir / start_bat
    - projects / characters 里的提示词与张数
@@ -51,12 +52,17 @@ createpicture 使用说明（公开版）
 四、LoRA
 ---------
 - 每个环境（profile）有自己的 LoRA 目录/可用列表。
-- **LoRA 按模型分类**：程序读取 safetensors 文件头，自动区分 Anima / SDXL·Illustrious / 其他架构。选中 Anima 环境时只显示 Anima LoRA（例如 Grok Girl），其他模型的 LoRA 不显示也不会生成；选中 SDXL/Illustrious 环境时隐藏 Anima LoRA。弹窗标题和提示会标出当前模型引擎。
+- **LoRA 按模型分类**：程序读取 safetensors 文件头/metadata，自动区分 Anima / Krea 2 / SDXL·Illustrious / 其他架构。Anima 环境只显示 Anima LoRA；Krea2 环境只显示 Krea2 LoRA；SDXL/Illustrious 环境只显示 SDXL LoRA。弹窗标题和提示会标出当前模型引擎；生成前也会按当前引擎强制过滤。
 - **Anima 环境**：名称“Anima Base v1.0（C盘 · 8188）”，默认 1024×1024、30 步、CFG 4；采样固定 `er_sde`/`simple`。切到 Anima 后宽高/步数/CFG 自动换成这套推荐值，切回 WAI/Animagine 会恢复原值。Anima 双人只支持“合并提示词”；RS 区域采样和左右角色 LoRA 尚未验证，会在启动前拦截。
+- **Krea 2 环境**：提供“Krea 2 官方 13G（C盘 · 8188）”与“Krea 2 Cat Tower 小模型（C盘 · 8188）”两个 profile；使用 `UNETLoader + CLIPLoader(type=krea2) + VAELoader + LoraLoaderModelOnly`。官方版默认 8 步、CFG 1.0、`euler/simple`；Cat Tower 默认 12 步、CFG 1.0、`er_sde/simple`。Krea2 双人只支持“合并提示词”；RS/左右角色 LoRA 会在启动前拦截。
+- **三族严格隔离**：Krea2 的 LoRA 不会出现在 Anima/SDXL 列表，Anima/SDXL 的 LoRA 也不会出现在 Krea2 列表。Krea2 识别使用 metadata、文件名、`transformer.` / `text_fusion` 键；SDXL 的 `transformer_blocks` 键不会误判。
 - LoRA 选择按“环境 + 项目”记忆：切项目、切环境自动恢复各自上次的组合。单人项目的项目级 LoRA 弹窗新增「默认」框：绿色=默认选中，白色=未选中；默认项对所有单人项目生效，普通勾选只对当前单人项目生效；每行默认和普通只能选一个。初始默认是 `fingers_adjuster_illustrious2.0stable_v1.0` ×0.55 + `highresbodyfix_v1` ×0.55（当前环境有这两个文件时），可在弹窗改；双人项目不显示默认框，LoRA 逻辑不变。
 - 每个项目切过去会加载当前环境的 LoRA 记忆；新项目按默认/当前环境规则初始化，选一次后记住；队列行会显示当前环境该项目生效的 LoRA（单人项目会合并默认项）。
 - 支持多个 LoRA 叠加、强度、备注、预览缩略图。
 - LoRA 行 `选择...` 左边有 `释放显存` 按钮：向已配置的 C/E ComfyUI 发送 `/free`，卸载模型并清空显存；正在生成或跑队列时会让你先停止。
+- LoRA 行还有 `显存卸载` 复选框：勾选后，下次自动启动 ComfyUI 时使用低显存脚本；不勾选按正常脚本启动。当前 C/E 都提供 `启动ComfyUI_显存卸载.bat`。切换后要重启正在运行的 ComfyUI 才生效；当前状态保存在配置的 `low_vram_launch`。
+- 显存卸载实际参数为 `--lowvram --disable-smart-memory --reserve-vram 2 --cpu-vae --cache-none`。本机 ComfyUI 0.48 不支持 `--auto-offload`、`--model-cache-size`，所以使用受支持的等效项。
+- LoRA 行上方/模型栏还有 `预设分辨率` 下拉：选项包含“无”、1024×1024、1280×720、1536×1024、1920×1080、2048×1024、2048×1152、2560×1080、2560×1440、3440×1440、1080×1920、1440×2560、2048×2048。选中预设后，生成时优先使用预设宽高；选“无”使用上方宽高。选择会保存到 `preset_resolution`。
 - 拖动每行左侧的 ≡ 手柄可调整 LoRA 顺序；顺序保存在本地 LoRA整理.json，下次打开保留；勾选的 LoRA 会按这个顺序写入生成配置。
 
 五、项目队列
@@ -69,6 +75,7 @@ createpicture 使用说明（公开版）
    - **“结束后进行”**：当前正在生成/当前人物还没结束时，点队列上方的“结束后进行”，当前任务**正常结束**后会自动开始已勾选的项目队列（按钮变“已安排·点击取消”，再点取消）；当前没在生成时点它=立即开始队列；按停止/彻底停止或生成失败会自动取消安排。按队列当前勾选和顺序执行；当前项目若也被勾选，会按队列再跑一次（断点续跑会跳过已完成）。
    - 队列底部有**全队列进度条**：按所有勾选项目总张数累计（已完成项目 + 当前项目进度 + 后续项目当前张数），显示 `全队列：done/total（第 x/y 个项目）`；完成显示“全队列：完成 total/total”，停止显示“全队列：已停止 done/total”。当前项目自己的进度仍在“开始生成”旁。
    - **本次倒计时**：当前项目进度条右侧显示 `已进行 … / 还剩 …`，按本次运行已完成图片的平均耗时估算剩余时间；不是累计/今日的历史平均。小于 60 分钟显示 `MM:SS`，满 60 分钟显示 `X天 X小时 X分钟 X秒`；开始新任务时重新计时。
+   - **每步 ETA**：进度条内显示 `%p% · 本图还要多久：MM:SS（x/y 步）`，由 ComfyUI WebSocket 的每步耗时实时估算当前图片。首步“计算中…”，采样完“收尾中…”，保存完“已完成”；整批 ETA 仍在上方。VAE 等收尾阶段不包含在采样步 ETA 内。
 4. 停止：
    - “停止队列”/“停止”/“彻底停止”都会让队列停下，不会自动切下一个项目。
    - 彻底停止只清当前项目在当前环境的断点。
@@ -185,10 +192,10 @@ createpicture 使用说明（公开版）
 2. 找不到 LoRA：LoRA 目录按当前 profile 的 start_bat / comfy_output 推导到对应 ComfyUI 的 ComfyUI\models\loras；C 盘和 E 盘两套是分开的（E 盘 8189 的 LoRA 在 E:\createpicture\ComfyUI\ComfyUI\models\loras）。确认当前环境和 LoRA 所在盘一致；缺失的会被跳过并警告。
 3. 图库搜索不到旧图：把旧图所在目录放进配置的 output_dir / comfy_output，或重建索引。
 4. 项目改名后旧图不归组：在本地 项目别名.json 加“旧名→新名”，再重建索引。
-5. 显存不足：降低分辨率/步数，关闭游戏/其他占显存程序；4GB 卡可尝试 --lowvram，速度会明显变慢。
+5. 显存不足：降低分辨率/步数，关闭游戏/其他占显存程序；程序提供“显存卸载”复选框，勾选后重启 ComfyUI 会用低显存参数。4GB 卡可尝试更低分辨率和更少步数，速度会明显变慢。
 6. 预览图与实际界面不一致：preview/ 是打码演示图；以实际界面为准。
 7. 之前版本的 iCloud 自动上传与“批量抽卡”旧脚本已移除；图片请手动上传。
-8. 当前不支持 Anima 的 UNet/CLIP/VAE 分离加载工作流；需要时请改用支持该结构的工具或等待通用工作流导入。
+8. 当前支持 SDXL/Illustrious、Anima Base v1.0、Krea 2 Turbo/Cat Tower 的固定结构；不支持任意工作流 JSON 导入。Anima/Krea2 双人都只支持合并提示词，RS 角色 LoRA 会拦截。
 9. 配置被覆盖/项目丢失：新版启动带单实例锁；每次保存前和启动时自动备份到 `配置备份/`（保留最近 60 份）。恢复：关闭所有 `批量生图` 窗口 → 在 `配置备份/` 选一份时间对得上的 `配置_*.json` 复制为 `配置.json` → 重新打开新版。旧版 exe 不认锁，仍可能覆盖配置；请勿启动旧 exe。
 10. 双人编辑器看不到张数：新版已把“布局/构图/张数/左区占比/场景权重”移到顶部；旧版在负向框下方，窗口矮时会被滚动区遮住。
 11. 超分/图库页按 Esc 后内容空白：旧版嵌入式页面被 Esc 隐藏（后台任务仍在跑）；新版已修：按 Esc 不再隐藏，切走再切回也会恢复显示。旧窗口若已白屏，等任务跑完关掉重开新版即可，结果不会丢。

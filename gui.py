@@ -169,6 +169,48 @@ def default_profiles():
             "single_default_loras": [],
             "project_loras": {},
         },
+        {
+            "name": "Krea 2 官方 13G（C盘 · 8188）",
+            "server": "http://127.0.0.1:8188",
+            "engine": "krea2",
+            "checkpoint": "krea2_turbo_fp8.safetensors",
+            "comfy_output": os.path.join(APP_DIR, "ComfyUI", "ComfyUI", "output"),
+            "output_dir": "",
+            "start_bat": os.path.join(APP_DIR, "ComfyUI", "run_nvidia_gpu.bat"),
+            "krea_unet": "krea2_turbo_fp8.safetensors",
+            "krea_clip": "qwen3vl_4b_fp8_scaled.safetensors",
+            "krea_vae": "qwen_image_vae.safetensors",
+            "krea_sampler": "euler",
+            "krea_scheduler": "simple",
+            "ui_width": 1024,
+            "ui_height": 1024,
+            "ui_steps": 8,
+            "ui_cfg": 1.0,
+            "loras": [],
+            "single_default_loras": [],
+            "project_loras": {},
+        },
+        {
+            "name": "Krea 2 Cat Tower 小模型（C盘 · 8188）",
+            "server": "http://127.0.0.1:8188",
+            "engine": "krea2",
+            "checkpoint": "krea2_cat_tower_turbo_int4_convrot_v1.0.safetensors",
+            "comfy_output": os.path.join(APP_DIR, "ComfyUI", "ComfyUI", "output"),
+            "output_dir": "",
+            "start_bat": os.path.join(APP_DIR, "ComfyUI", "run_nvidia_gpu.bat"),
+            "krea_unet": "krea2_cat_tower_turbo_int4_convrot_v1.0.safetensors",
+            "krea_clip": "qwen3vl_4b_fp8_scaled.safetensors",
+            "krea_vae": "qwen_image_vae.safetensors",
+            "krea_sampler": "er_sde",
+            "krea_scheduler": "simple",
+            "ui_width": 1024,
+            "ui_height": 1024,
+            "ui_steps": 12,
+            "ui_cfg": 1.0,
+            "loras": [],
+            "single_default_loras": [],
+            "project_loras": {},
+        },
     ]
 
 
@@ -293,8 +335,8 @@ def available_loras(prof):
     for name in names:
         family = lora_family_by_name(name, prof)
         if family is None:
-            # 服务端列表里但本地找不到的文件：SDXL 环境保留兼容行为，Anima 不混入。
-            if engine != "anima":
+            # 服务端列表里但本地找不到的文件：SDXL 环境保留兼容行为，Anima/Krea2 不混入。
+            if engine not in ("anima", "krea2"):
                 out.append(name)
         elif lora_family_allowed(family, engine):
             out.append(name)
@@ -303,6 +345,7 @@ def available_loras(prof):
 
 LORA_FAMILY_SDXL = "sdxl"
 LORA_FAMILY_ANIMA = "anima"
+LORA_FAMILY_KREA2 = "krea2"
 LORA_FAMILY_OTHER = "other"
 _LORA_HEADER_CACHE = {}
 _ANIMA_LORA_RX = re.compile(
@@ -313,6 +356,7 @@ _SDXL_LORA_RX = re.compile(
     r"lora_(?:unet[._-](?:input_blocks|output_blocks|middle_block|time_embed|label_emb|down_blocks|up_blocks)|te1_|te2_)",
     re.I,
 )
+_KREA2_LORA_RX = re.compile(r"text_fusion|(?:^|\n)transformer\.", re.I)
 
 
 def profile_engine(prof):
@@ -320,6 +364,8 @@ def profile_engine(prof):
     e = str((prof or {}).get("engine") or "").strip().lower()
     if e in ("illustrious", "sd_xl", "stable-diffusion-xl"):
         return LORA_FAMILY_SDXL
+    if e in ("krea2", "krea 2", "krea_2", "krea-2"):
+        return LORA_FAMILY_KREA2
     return e or LORA_FAMILY_SDXL
 
 
@@ -327,10 +373,28 @@ def engine_display_name(engine):
     e = str(engine or "").strip().lower()
     if e == LORA_FAMILY_ANIMA:
         return "Anima"
+    if e == LORA_FAMILY_KREA2:
+        return "Krea 2"
     if e in (LORA_FAMILY_SDXL, "illustrious"):
         return "SDXL / Illustrious"
     return e.upper() or "SDXL"
 
+
+RESOLUTION_PRESETS = (
+    "无",
+    "1024×1024",
+    "1280×720",
+    "1536×1024",
+    "1920×1080",
+    "2048×1024",
+    "2048×1152",
+    "2560×1080",
+    "2560×1440",
+    "3440×1440",
+    "1080×1920",
+    "1440×2560",
+    "2048×2048",
+)
 
 PROFILE_UI_KEYS = (
     ("width", "ui_width", int),
@@ -363,8 +427,8 @@ def apply_profile_ui_to_cfg(prof, cfg):
 
 def lora_family_allowed(family, engine):
     e = str(engine or "").strip().lower()
-    if e == LORA_FAMILY_ANIMA:
-        return family == LORA_FAMILY_ANIMA
+    if e in (LORA_FAMILY_ANIMA, LORA_FAMILY_KREA2):
+        return family == e
     if e in (LORA_FAMILY_SDXL, "illustrious"):
         return family == LORA_FAMILY_SDXL
     return family == e
@@ -405,10 +469,21 @@ def lora_family_from_path(path):
     meta = meta if isinstance(meta, dict) else {}
     arch = str(meta.get("modelspec.architecture") or "").lower()
     base = str(meta.get("ss_base_model_version") or "").lower()
+    # Krea 2 LoRAs can use DiT-like keys similar to Anima, so metadata/filename
+    # detection must run before the Anima key heuristic.
+    meta_text = " ".join(str(v) for v in meta.values()).lower()
+    fname = os.path.basename(str(path)).lower()
+    if re.search(r"krea[\s._-]?2", " ".join((arch, base, meta_text, fname))):
+        return LORA_FAMILY_KREA2
     if "anima" in arch or "anima" in base:
         return LORA_FAMILY_ANIMA
     keys = [k for k in header.keys() if k != "__metadata__"]
     joined = "\n".join(keys)
+    # Krea 2 LoRAs (Comfy-Org style) use transformer.* / text_fusion.* keys,
+    # often without __metadata__; detect these before the generic Anima/SDXL
+    # key heuristics.
+    if _KREA2_LORA_RX.search(joined):
+        return LORA_FAMILY_KREA2
     # Anima DiT LoRA keys (e.g. lora_unet_blocks_0_cross_attn_*), including
     # llm_adapter blocks in newer Anima training.
     if _ANIMA_LORA_RX.search(joined):
@@ -1571,6 +1646,7 @@ class GenerateWorker(QThread):
     sig_log = Signal(str)
     sig_progress = Signal(int, int)
     sig_job_seconds = Signal(float)
+    sig_step_eta = Signal(float, int, int)
     sig_done = Signal(bool, list)
 
     def __init__(self, cfg, state, jobs, stop_event, comfy_out, target_out):
@@ -1594,11 +1670,55 @@ class GenerateWorker(QThread):
                 return p
             i += 1
 
+    def _handle_step_message(self, msg, pid, tracker):
+        """Update per-step ETA from ComfyUI /ws progress events."""
+        try:
+            if not isinstance(msg, dict) or str(msg.get("type") or "") != "progress":
+                return
+            data = msg.get("data") or {}
+            if str(data.get("prompt_id") or "") != str(pid):
+                return
+            value = int(data.get("value") or 0)
+            maxv = int(data.get("max") or 0)
+            # 只跟踪真正的多步采样器；普通节点 max=1 的进度不算本图采样步。
+            if maxv <= 1 or value <= 0:
+                return
+            prev = tracker.get("value")
+            prev_t = tracker.get("time")
+            now = time.time()
+            if prev is not None and prev >= value:
+                return
+            if prev is not None and prev_t is not None:
+                dt = now - prev_t
+                if dt > 0:
+                    tracker["intervals"].append(dt / float(value - prev))
+            tracker["value"] = value
+            tracker["time"] = now
+            if value >= maxv:
+                self.sig_step_eta.emit(-2.0, value, maxv)
+            elif tracker["intervals"]:
+                samples = tracker["intervals"][-8:]
+                avg = sum(samples) / float(len(samples))
+                remaining = max(0.0, float(maxv - value) * avg)
+                self.sig_step_eta.emit(remaining, value, maxv)
+            else:
+                self.sig_step_eta.emit(-1.0, value, maxv)
+        except Exception:
+            pass
+
     def run(self):
         cfg = self.cfg
         server = cfg["server"].rstrip("/")
         client_id = str(uuid.uuid4())
         done = self.state.setdefault("done", {})
+        ws = None
+        try:
+            ws = auto_gen.ComfyProgressWS(server, client_id)
+            ws.connect()
+        except Exception:
+            ws = None
+        if ws is None:
+            self.sig_step_eta.emit(-4.0, 0, 0)
         new_files = []
         completed = True
         project_no = int(cfg.get("project", 0)) + 1
@@ -1640,19 +1760,31 @@ class GenerateWorker(QThread):
 
             pid = resp["prompt_id"]
             t0 = time.time()
+            tracker = {"value": None, "time": None, "intervals": []}
+            self.sig_step_eta.emit(-1.0, 0, 0)
             hist = None
+            last_hist = 0.0
             while time.time() - t0 < 1800:
                 if self.stop.is_set():
                     break
-                try:
-                    h = auto_gen.get_json(server + "/history/" + pid)
-                except Exception:
-                    time.sleep(1)
-                    continue
-                if pid in h:
-                    hist = h[pid]
-                    break
-                time.sleep(1)
+                if ws is not None:
+                    msg = ws.recv_json(timeout=0.15)
+                    if msg:
+                        self._handle_step_message(msg, pid, tracker)
+                now = time.time()
+                if now - last_hist >= 1.0:
+                    last_hist = now
+                    try:
+                        h = auto_gen.get_json(server + "/history/" + pid)
+                    except Exception:
+                        h = {}
+                    if pid in h:
+                        hist = h[pid]
+                        break
+                if ws is None:
+                    time.sleep(0.2)
+            if hist is not None:
+                self.sig_step_eta.emit(-3.0, 0, 0)
 
             if hist is None:
                 self.sig_log.emit("[停止] %s 人物%d 已中止" % (j["char"], j["pi"]))
@@ -1738,6 +1870,8 @@ class GenerateWorker(QThread):
                 idx, len(self.jobs), j["char"], j["pi"], j["k"], j["count"],
                 dur, ", ".join(final_names) or "(未返回文件名)"))
 
+        if ws is not None:
+            ws.close()
         self.sig_done.emit(completed, new_files)
 
 
@@ -2359,6 +2493,19 @@ class MainWindow(QMainWindow):
         self.model_combo.setCurrentIndex(int(self.cfg["profile"]))
         self.model_combo.currentIndexChanged.connect(self.on_model_changed)
         top2.addWidget(self.model_combo)
+        top2.addSpacing(16)
+        top2.addWidget(QLabel("预设分辨率："))
+        self.combo_preset_res = QComboBox()
+        self.combo_preset_res.setMinimumWidth(150)
+        self.combo_preset_res.addItems(RESOLUTION_PRESETS)
+        preset0 = str(self.cfg.get("preset_resolution") or "无").strip()
+        pidx = self.combo_preset_res.findText(preset0)
+        self.combo_preset_res.setCurrentIndex(pidx if pidx >= 0 else 0)
+        self.combo_preset_res.setToolTip(
+            "选中预设分辨率后，实际生成优先使用它；选“无”则使用上方的宽/高。\n"
+            "上方宽高仍可编辑，但当前仅作为“无”时的备用值。")
+        self.combo_preset_res.currentTextChanged.connect(self.on_preset_resolution_changed)
+        top2.addWidget(self.combo_preset_res)
         top2.addStretch(1)
         self.btn_lookup = ImageDropButton("查图 / 图库")
         self.btn_lookup.setToolTip("点击打开图库搜索；也可以把图片直接拖到这个按钮上反查参数")
@@ -2389,6 +2536,18 @@ class MainWindow(QMainWindow):
         self.lbl_loras = QLabel("无（未启用）")
         self.lbl_loras.setWordWrap(True)
         lora_row.addWidget(self.lbl_loras, 1)
+        self.chk_low_vram = ClickableCheckBox("显存卸载")
+        self.chk_low_vram.setChecked(bool(self.cfg.get("low_vram_launch", False)))
+        self.chk_low_vram.setCursor(Qt.PointingHandCursor)
+        self.chk_low_vram.setToolTip(
+            "勾选：下次自动启动 ComfyUI 时使用低显存参数\n"
+            "--lowvram --disable-smart-memory --reserve-vram 2 --cpu-vae --cache-none\n"
+            "不勾选：正常启动。当前已经运行的 ComfyUI 需要重启后生效。\n"
+            "本机 ComfyUI 不支持 --auto-offload / --model-cache-size，已用受支持的等效参数。")
+        self.chk_low_vram.setStyleSheet(
+            "QCheckBox { padding: 2px 4px; } QCheckBox:checked { color: #1a7f37; font-weight: bold; }")
+        self.chk_low_vram.toggled.connect(self.on_low_vram_toggled)
+        lora_row.addWidget(self.chk_low_vram)
         self.btn_free_vram = QPushButton("释放显存")
         self.btn_free_vram.setToolTip("向已配置的 ComfyUI 发送 /free，卸载模型并清空显存；生成/队列运行中请先停止")
         self.btn_free_vram.clicked.connect(self.free_vram)
@@ -2453,6 +2612,8 @@ class MainWindow(QMainWindow):
         self.progress = QProgressBar()
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
+        self.progress.setFormat("%p% · 本图还要多久：—")
+        self.progress.setToolTip("进度条内会按当前图片的每步耗时估算本图剩余时间；上方还显示整批剩余时间")
         run_row.addWidget(self.progress, 1)
         self.lbl_status = QLabel("就绪")
         self.lbl_status.setMinimumWidth(110)
@@ -2805,6 +2966,15 @@ class MainWindow(QMainWindow):
         suffix = "（下一次开始生成生效）" if (self.worker and self.worker.isRunning()) else ""
         self.append_log("断点续跑：%s%s" % ("开启" if checked else "关闭", suffix))
 
+    def on_low_vram_toggled(self, checked):
+        self.cfg["low_vram_launch"] = bool(checked)
+        self.save_config()
+        self.append_log("显存卸载：%s（重启 ComfyUI 后生效）" % ("开启" if checked else "关闭"))
+
+    def on_preset_resolution_changed(self, text):
+        self.cfg["preset_resolution"] = str(text or "无").strip()
+        self.save_config()
+
     def _current_profile_engine(self):
         try:
             return profile_engine(self.cfg["profiles"][int(self.model_combo.currentIndex())])
@@ -2913,6 +3083,13 @@ class MainWindow(QMainWindow):
             return True
 
         bat = prof.get("start_bat") or default_start_bat(prof)
+        if bat and getattr(self, "chk_low_vram", None) is not None and self.chk_low_vram.isChecked():
+            low_bat = os.path.join(os.path.dirname(bat), "启动ComfyUI_显存卸载.bat")
+            if os.path.exists(low_bat):
+                bat = low_bat
+                self.append_log("显存卸载已勾选：使用低显存启动参数")
+            else:
+                self.append_log("[提示] 找不到低显存启动脚本，按正常参数启动：%s" % low_bat)
         if bat and os.path.exists(bat):
             self.append_log("ComfyUI 未运行，正在自动启动（%s）..." % prof.get("name", ""))
             self.lbl_status.setText("正在启动 ComfyUI...")
@@ -3210,7 +3387,8 @@ class MainWindow(QMainWindow):
         self._load_multi_group(gi)
 
     def _update_multi_side_lora_buttons(self):
-        anima = (self._current_profile_engine() == "anima")
+        engine = self._current_profile_engine()
+        limited = engine in ("anima", "krea2")
         for side, name, btn in (
             ("left", getattr(self, "multi_left_lora_name", ""), getattr(self, "multi_left_lora_btn", None)),
             ("right", getattr(self, "multi_right_lora_name", ""), getattr(self, "multi_right_lora_btn", None)),
@@ -3218,9 +3396,10 @@ class MainWindow(QMainWindow):
             if btn is None:
                 continue
             name = str(name or "").strip()
-            if anima:
-                btn.setText("（Anima 不支持 RS）")
-                btn.setToolTip("Anima 当前只支持双人合并提示词；RS 角色 LoRA 不会在 Anima 环境中生效。")
+            if limited:
+                label = engine_display_name(engine)
+                btn.setText("（%s 不支持 RS）" % label)
+                btn.setToolTip("%s 当前只支持双人合并提示词；RS 角色 LoRA 不会在 %s 环境中生效。" % (label, label))
                 btn.setEnabled(False)
                 continue
             btn.setText(name or "（无）")
@@ -3239,11 +3418,12 @@ class MainWindow(QMainWindow):
             prof = self.cfg["profiles"][idx]
         except Exception:
             return
-        if profile_engine(prof) == "anima":
+        if profile_engine(prof) in ("anima", "krea2"):
+            label = engine_display_name(profile_engine(prof))
             QMessageBox.information(
                 self, "角色 LoRA",
-                "Anima 模式暂不支持 RS 双人角色 LoRA。\n\n"
-                "请把双人布局改成“合并提示词”，或切回 SDXL / Illustrious 环境使用 RS 模式。")
+                "%s 模式暂不支持 RS 双人角色 LoRA。\n\n"
+                "请把双人布局改成“合并提示词”，或切回 SDXL / Illustrious 环境使用 RS 模式。" % label)
             return
         lora_dir = profile_lora_dir(prof)
         try:
@@ -3289,12 +3469,12 @@ class MainWindow(QMainWindow):
         mode = str(self.multi_mode.currentData() or "merged")
         regional = (mode == "regional")
         rs = (mode == "rs")
-        anima = (self._current_profile_engine() == "anima")
+        limited = (self._current_profile_engine() in ("anima", "krea2"))
         self.multi_split.setEnabled(regional or rs)
         self.multi_global.setEnabled(regional)
         for w in (self.multi_left_lora_btn, self.multi_right_lora_btn,
                   self.multi_left_lora_strength, self.multi_right_lora_strength):
-            w.setEnabled(rs and not anima)
+            w.setEnabled(rs and not limited)
         if rs:
             self.multi_split.setToolTip("RS 模式：左/上角色区域所占百分比（依构图左右或上下）；默认 50%")
             self.multi_global.setToolTip("仅“左右分区（原生实验）”模式有效；RS 模式不使用这个权重")
@@ -4443,6 +4623,8 @@ class MainWindow(QMainWindow):
         cur_prof.setdefault("engine", "sdxl")
         cfg["engine"] = profile_engine(cur_prof)
         cfg["resume"] = bool(self.chk_resume.isChecked())
+        cfg["low_vram_launch"] = bool(self.chk_low_vram.isChecked())
+        cfg["preset_resolution"] = str(self.combo_preset_res.currentText() or "无").strip()
         cfg["projects"] = copy.deepcopy(self.projects)
         cfg["project"] = int(self.pidx)
         # 兼容旧字段（给命令行脚本兜底）：只镜像当前项目
@@ -4467,8 +4649,27 @@ class MainWindow(QMainWindow):
             cfg["anima_clip"] = str(prof.get("anima_clip") or "qwen_3_06b_base.safetensors").strip()
             cfg["anima_vae"] = str(prof.get("anima_vae") or "qwen_image_vae.safetensors").strip()
             cfg["checkpoint"] = str(prof.get("checkpoint") or cfg["anima_unet"])
+        elif engine == "krea2":
+            cfg["krea_unet"] = str(prof.get("krea_unet") or prof.get("checkpoint") or "krea2_turbo_fp8.safetensors").strip()
+            cfg["krea_clip"] = str(prof.get("krea_clip") or "qwen3vl_4b_fp8_scaled.safetensors").strip()
+            cfg["krea_vae"] = str(prof.get("krea_vae") or "qwen_image_vae.safetensors").strip()
+            cfg["krea_sampler"] = str(prof.get("krea_sampler") or "euler").strip() or "euler"
+            cfg["krea_scheduler"] = str(prof.get("krea_scheduler") or "simple").strip() or "simple"
+            cfg["sampler_name"] = cfg["krea_sampler"]
+            cfg["scheduler"] = cfg["krea_scheduler"]
+            cfg["checkpoint"] = str(prof.get("checkpoint") or cfg["krea_unet"])
         else:
             cfg["checkpoint"] = prof.get("checkpoint", cfg["checkpoint"])
+        # 预设分辨率优先于上方宽/高；选“无”则完全使用上方值。
+        preset = str(cfg.get("preset_resolution") or "无").strip()
+        if preset != "无":
+            m = re.match(r"^\s*(\d+)\s*[×xX*]\s*(\d+)\s*$", preset)
+            if m:
+                cfg["width"] = int(m.group(1))
+                cfg["height"] = int(m.group(2))
+                self.append_log("预设分辨率：%s（优先于上方宽高）" % preset)
+            else:
+                self.append_log("[提示] 预设分辨率格式无法识别，使用上方宽高：%s" % preset)
         comfy_out, target_out = effective_paths(cfg)
         self._server = cfg["server"]
 
@@ -4557,8 +4758,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "提示", "没有可生成的内容：请至少填一条正面提示词。")
             return False
 
-        # Anima 目前走单体 / 合并双人图；RS 采样器尚未验证兼容 Anima。
-        if engine == "anima" and is_multi:
+        # Anima / Krea2 目前走单体 / 合并双人图；RS 采样器尚未验证兼容。
+        if engine in ("anima", "krea2") and is_multi:
             modes = []
             for g in (_multi_config(proj).get("groups") or []):
                 if not g.get("enabled", True):
@@ -4568,14 +4769,15 @@ class MainWindow(QMainWindow):
                     continue
                 modes.append(str(g.get("mode") or "merged").strip().lower())
             if "rs" in modes:
+                label = engine_display_name(engine)
                 QMessageBox.warning(
-                    self, "Anima 模式",
-                    "Anima 当前只支持单人项目和双人“合并提示词”。\n\n"
-                    "RS 区域采样/左右角色 LoRA 尚未验证与 Anima 兼容。请把双人布局改成“合并提示词”，"
-                    "或切回 SDXL / Illustrious 环境使用 RS 模式。")
+                    self, label + " 模式",
+                    "%s 当前只支持单人项目和双人“合并提示词”。\n\n"
+                    "RS 区域采样/左右角色 LoRA 尚未验证与 %s 兼容。请把双人布局改成“合并提示词”，"
+                    "或切回 SDXL / Illustrious 环境使用 RS 模式。" % (label, label))
                 return False
             if "regional" in modes:
-                self.append_log("[Anima] 双人“左右分区（实验）”暂不支持，按合并提示词生成。")
+                self.append_log("[%s] 双人“左右分区（实验）”暂不支持，按合并提示词生成。" % engine_display_name(engine))
 
         # 先确认 ComfyUI 在不在；不在就自动启动
         if not self.ensure_comfyui(cfg, prof):
@@ -4716,6 +4918,7 @@ class MainWindow(QMainWindow):
         self.worker = GenerateWorker(cfg, state, jobs, self.stop_event, comfy_out, target_out)
         self.worker.sig_log.connect(self.append_log)
         self.worker.sig_job_seconds.connect(self._on_job_seconds)
+        self.worker.sig_step_eta.connect(self._on_step_eta)
         self.worker.sig_progress.connect(self.on_progress)
         self.worker.sig_done.connect(self.on_generated)
         self._reset_run_eta(len(jobs))
@@ -4732,12 +4935,38 @@ class MainWindow(QMainWindow):
         mins, rest = divmod(rem, 60)
         return "%d天 %d小时 %d分钟 %d秒" % (days, hours, mins, rest)
 
+    def _set_step_eta_text(self, text):
+        try:
+            self.progress.setFormat("%p% · 本图还要多久：" + str(text))
+        except Exception:
+            pass
+
+    def _on_step_eta(self, remaining, value, max_value):
+        try:
+            rem = float(remaining)
+            if rem <= -4:
+                txt = "不可用"
+            elif rem <= -3:
+                txt = "已完成"
+            elif rem <= -2:
+                txt = "收尾中…"
+            elif rem < 0:
+                txt = "计算中…"
+            else:
+                txt = self._fmt_eta_duration(rem)
+                if max_value and value:
+                    txt += "（%d/%d 步）" % (int(value), int(max_value))
+        except Exception:
+            txt = "计算中…"
+        self._set_step_eta_text(txt)
+
     def _reset_run_eta(self, total_jobs):
         self._run_started_at = time.time()
         self._run_finished_at = None
         self._run_total_jobs = int(total_jobs or 0)
         self._run_done_jobs = 0
         self._run_job_times = []
+        self._set_step_eta_text("计算中…")
         self._eta_timer.start()
         self._update_eta_label()
 
@@ -4780,6 +5009,7 @@ class MainWindow(QMainWindow):
             return
         self._run_finished_at = time.time()
         self._eta_timer.stop()
+        self._set_step_eta_text("—")
         self._update_eta_label()
 
     def on_progress(self, idx, total):

@@ -16,14 +16,18 @@
   - 生成完的图都在 ComfyUI\\ComfyUI\\output
 """
 
+import base64
 import json
 import os
 import random
 import re
 import shutil
+import socket
+import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -101,9 +105,186 @@ def post_no_content(url, payload, timeout=60):
     return True
 
 
+class ComfyProgressWS:
+    """Small stdlib-only WebSocket client for ComfyUI progress events.
+
+    ComfyUI sends JSON text frames on /ws?clientId=...; this reads just enough
+    of RFC6455 to surface {"type":"progress","data":{...}} without adding a
+    third-party dependency. It ignores binary preview frames.
+    """
+
+    def __init__(self, server, client_id):
+        u = urllib.parse.urlparse(str(server or "").strip())
+        self.host = u.hostname or "127.0.0.1"
+        self.port = u.port or (443 if u.scheme == "https" else 80)
+        self.secure = (u.scheme == "https")
+        self.client_id = str(client_id or "")
+        self.sock = None
+        self.buf = bytearray()
+        self.closed = True
+        self._frag_opcode = None
+        self._frag_data = bytearray()
+
+    def connect(self):
+        sock = socket.create_connection((self.host, self.port), timeout=3)
+        if self.secure:
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=self.host)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        path = "/ws?clientId=" + urllib.parse.quote(self.client_id, safe="")
+        req = (
+            "GET %s HTTP/1.1\r\n"
+            "Host: %s:%d\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Key: %s\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            "\r\n"
+        ) % (path, self.host, self.port, key)
+        sock.sendall(req.encode("ascii"))
+        sock.settimeout(3)
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("WebSocket handshake closed")
+            data += chunk
+        head, rest = data.split(b"\r\n\r\n", 1)
+        status = head.split(b"\r\n", 1)[0]
+        if b" 101 " not in status and not status.endswith(b" 101"):
+            sock.close()
+            raise RuntimeError("WebSocket handshake failed: %r" % status[:120])
+        self.sock = sock
+        self.buf = bytearray(rest)
+        self.closed = False
+        return True
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+        self.sock = None
+        self.closed = True
+
+    def _ensure(self, n, deadline):
+        while len(self.buf) < n:
+            if self.closed or self.sock is None:
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                self.sock.settimeout(max(0.01, remaining))
+                chunk = self.sock.recv(4096)
+            except socket.timeout:
+                return False
+            except OSError:
+                self.closed = True
+                return False
+            if not chunk:
+                self.closed = True
+                return False
+            self.buf.extend(chunk)
+        return True
+
+    def _send_control(self, opcode, payload=b""):
+        if self.closed or self.sock is None:
+            return
+        data = bytes(payload or b"")
+        mask = os.urandom(4)
+        header = bytes([0x80 | opcode, 0x80 | len(data)]) + mask
+        masked = bytes(data[i] ^ mask[i % 4] for i in range(len(data)))
+        try:
+            self.sock.sendall(header + masked)
+        except OSError:
+            self.closed = True
+
+    def recv_json(self, timeout=0.2):
+        if self.closed or self.sock is None:
+            return None
+        deadline = time.monotonic() + max(0.0, float(timeout or 0.0))
+        while True:
+            if not self._ensure(2, deadline):
+                return None
+            b1, b2 = self.buf[0], self.buf[1]
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            off = 2
+            if length == 126:
+                if not self._ensure(4, deadline):
+                    return None
+                length = int.from_bytes(self.buf[2:4], "big")
+                off = 4
+            elif length == 127:
+                if not self._ensure(10, deadline):
+                    return None
+                length = int.from_bytes(self.buf[2:10], "big")
+                off = 10
+            mask = None
+            if masked:
+                if not self._ensure(off + 4, deadline):
+                    return None
+                mask = bytes(self.buf[off:off + 4])
+                off += 4
+            total = off + length
+            if not self._ensure(total, deadline):
+                return None
+            payload = bytes(self.buf[off:total])
+            del self.buf[:total]
+            if masked and mask:
+                payload = bytes(payload[i] ^ mask[i % 4] for i in range(len(payload)))
+            if opcode == 8:
+                self.close()
+                return None
+            if opcode == 9:
+                self._send_control(10, payload)
+                continue
+            if opcode == 10:
+                continue
+            if opcode == 2:
+                # Binary messages are preview images, not step progress.
+                continue
+            if opcode == 1:
+                if not fin:
+                    self._frag_opcode = 1
+                    self._frag_data.extend(payload)
+                    continue
+                data = payload
+                if self._frag_data:
+                    self._frag_data.extend(payload)
+                    data = bytes(self._frag_data)
+                    self._frag_data.clear()
+                    self._frag_opcode = None
+                try:
+                    return json.loads(data.decode("utf-8"))
+                except Exception:
+                    continue
+            if opcode == 0:
+                if not fin:
+                    self._frag_data.extend(payload)
+                    continue
+                self._frag_data.extend(payload)
+                data = bytes(self._frag_data)
+                self._frag_data.clear()
+                op = self._frag_opcode
+                self._frag_opcode = None
+                if op == 1:
+                    try:
+                        return json.loads(data.decode("utf-8"))
+                    except Exception:
+                        continue
+                continue
+
+
 def build_graph(cfg, prompt, negative, seed, prefix):
-    if str(cfg.get("engine") or "sdxl").strip().lower() == "anima":
+    engine = str(cfg.get("engine") or "sdxl").strip().lower()
+    if engine == "anima":
         return build_anima_graph(cfg, prompt, negative, seed, prefix)
+    if engine == "krea2":
+        return build_krea2_graph(cfg, prompt, negative, seed, prefix)
     graph = {
         "1": {"class_type": "CheckpointLoaderSimple",
               "inputs": {"ckpt_name": cfg["checkpoint"]}},
@@ -209,6 +390,62 @@ def build_anima_graph(cfg, prompt, negative, seed, prefix):
     return graph
 
 
+def build_krea2_graph(cfg, prompt, negative, seed, prefix):
+    """Krea 2 (Turbo / Cat Tower) graph: UNET + Qwen3-VL text encoder + Qwen VAE."""
+    engine = "krea2"
+    unet = str(cfg.get("krea_unet") or cfg.get("checkpoint") or "krea2_turbo_fp8.safetensors").strip() or "krea2_turbo_fp8.safetensors"
+    clip = str(cfg.get("krea_clip") or "qwen3vl_4b_fp8_scaled.safetensors").strip() or "qwen3vl_4b_fp8_scaled.safetensors"
+    vae = str(cfg.get("krea_vae") or "qwen_image_vae.safetensors").strip() or "qwen_image_vae.safetensors"
+    sampler = str(cfg.get("sampler_name") or cfg.get("krea_sampler") or "er_sde").strip() or "er_sde"
+    scheduler = str(cfg.get("scheduler") or cfg.get("krea_scheduler") or "simple").strip() or "simple"
+    graph = {
+        "1": {"class_type": "UNETLoader",
+              "inputs": {"unet_name": unet, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader",
+              "inputs": {"clip_name": clip, "type": "krea2", "device": "default"}},
+        "3": {"class_type": "VAELoader",
+              "inputs": {"vae_name": vae}},
+        "4": {"class_type": "CLIPTextEncode",
+              "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "CLIPTextEncode",
+              "inputs": {"text": negative, "clip": ["2", 0]}},
+        "6": {"class_type": "EmptyLatentImage",
+              "inputs": {"width": cfg["width"], "height": cfg["height"], "batch_size": 1}},
+        "7": {"class_type": "KSampler",
+              "inputs": {"model": ["1", 0], "positive": ["4", 0], "negative": ["5", 0],
+                         "latent_image": ["6", 0], "seed": seed, "steps": cfg["steps"],
+                         "cfg": cfg["cfg"], "sampler_name": sampler,
+                         "scheduler": scheduler, "denoise": 1.0}},
+        "8": {"class_type": "VAEDecode",
+              "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+        "9": {"class_type": "SaveImage",
+              "inputs": {"images": ["8", 0], "filename_prefix": prefix}},
+    }
+    # Krea 2 LoRAs are model-only (DiT blocks); do not chain a CLIP LoRA.
+    model_ref = ["1", 0]
+    for i, l in enumerate(cfg.get("loras") or []):
+        name = str(l.get("name") or "").strip()
+        if not name:
+            continue
+        try:
+            strength = float(l.get("strength", 0.8))
+        except (TypeError, ValueError):
+            strength = 0.8
+        nid = str(10 + i)
+        graph[nid] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": [model_ref[0], model_ref[1]],
+                "lora_name": name,
+                "strength_model": strength,
+            },
+        }
+        model_ref = [nid, 0]
+    if len(graph) > 9:
+        graph["7"]["inputs"]["model"] = [model_ref[0], model_ref[1]]
+    return graph
+
+
 def rs_dimensions(width, height):
     """RS MultiCharacter Sampler requires dimensions divisible by 16 (64–4096)."""
     def one(v):
@@ -228,8 +465,8 @@ def build_rs_multi_graph(cfg, multi, seed, prefix):
     optional per-side LoRAs go into RSMultiCharacterPrompts.  Boxes are derived
     from the existing left/top fraction (split) and compose (side/stack).
     """
-    if str(cfg.get("engine") or "sdxl").strip().lower() == "anima":
-        raise RuntimeError("Anima 模式暂不支持 RS 双人取样；请使用合并提示词或切回 SDXL 环境。")
+    if str(cfg.get("engine") or "sdxl").strip().lower() in ("anima", "krea2"):
+        raise RuntimeError("当前模型引擎暂不支持 RS 双人取样；请使用合并提示词或切回 SDXL 环境。")
     m = multi or {}
     left = m.get("left") or {}
     right = m.get("right") or {}
@@ -363,8 +600,8 @@ def build_multi_graph(cfg, multi, seed, prefix):
     mode = str(m.get("mode") or "merged").strip().lower()
     engine = str(cfg.get("engine") or "sdxl").strip().lower()
     if mode == "rs":
-        if engine == "anima":
-            raise RuntimeError("Anima 模式暂不支持 RS 双人取样；请使用合并提示词或切回 SDXL 环境。")
+        if engine in ("anima", "krea2"):
+            raise RuntimeError("当前模型引擎暂不支持 RS 双人取样；请使用合并提示词或切回 SDXL 环境。")
         return build_rs_multi_graph(cfg, m, seed, prefix)
     left = m.get("left") or {}
     right = m.get("right") or {}
@@ -376,7 +613,7 @@ def build_multi_graph(cfg, multi, seed, prefix):
     compose = str(m.get("compose") or "auto").strip().lower()
     # Anima has no verified per-side/RS sampler path: merged (and regional
     # requests) go through its standard graph with prompt-level composition.
-    if engine == "anima":
+    if engine in ("anima", "krea2"):
         hint = ""
         if compose == "side":
             hint = "side-by-side"

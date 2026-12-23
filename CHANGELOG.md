@@ -1,5 +1,37 @@
 # 更新记录
 
+## 每步 ETA + 预设分辨率下拉（2026-12-23 晚）
+
+- 需求：① 在进度条红框处增加“本图还要多久”，按当前图片每步耗时推算；② 在模型栏右侧增加预设分辨率下拉，包含“无”；预设与上方宽高同时存在时预设优先，选“无”时使用上方宽高。
+- 每步 ETA：新增纯标准库 WebSocket 客户端 `auto_gen.ComfyProgressWS` 读取 ComfyUI `/ws` 的 `progress` 事件（不新增第三方依赖）；`GenerateWorker` 新增 `sig_step_eta`，按相邻步进间隔估算当前图片剩余采样时间。进度条内显示 `%p% · 本图还要多久：MM:SS（x/y 步）`；首步显示“计算中…”，采样结束显示“收尾中…”，保存完成后显示“已完成”。已实测 4 步任务：step2 约 1.44 秒、step3 约 1.18 秒、step4“收尾中”，最终完成；整批 ETA 仍保留在进度条上方。
+- 预设分辨率：顶部新增 `预设分辨率` 下拉，选项 无/1024×1024/1280×720/1536×1024/1920×1080/2048×1024/2048×1152/2560×1080/2560×1440/3440×1440/1080×1920/1440×2560/2048×2048；选中后 `start_run()` 用预设覆盖 `cfg.width/height`，不影响上方宽高输入；选“无”按上方宽高。选择即保存到 `preset_resolution`；离屏验证 13 个选项、首项“无”、进度条格式、配置回读。
+- 其他：`low_vram_launch` 仍为 True；当前 ComfyUI 正按低显存参数运行；Krea2 LoRA 家族隔离保持不变。
+- 备份：`06_备份与归档\步进ETA与预设分辨率前备份_20261223_211242`。
+- 部署：新 exe SHA256 `8d991a3b84d0bf06244a11e59721a67f4d2c4637b40e4e740739c0a8f521cb3c`；`--smoke` 退出 0；验证时 `preset_resolution=无`，用户随后实际切到 `3440×1440`。
+- 文档同步（2026-12-23 21:30）：`使用说明.txt`、`README.md`、`项目文档.md`、`createpicture_功能大全介绍.md/.docx`、`createpicture_功能大全与使用方法.md`、`createpicture_融合交接日志.md` 已补 Krea2 双模型、LoRA 三族隔离、显存卸载、每步 ETA、预设分辨率，并修正旧“不支持 Anima/Krea2”说法；移交目录为 `05_备份与归档\交接资料`。当前用户配置已为 Krea2 官方 + 预设 3440×1440 + 显存卸载勾选。
+
+## 显存卸载复选框 + Krea2 LoRA 完整接入（2026-12-23 晚）
+
+- 需求：在程序里增加“显存卸载”勾选；勾选后按低显存参数启动 ComfyUI，不勾选正常启动；同时把 BArtstyle、Himitsu 和 Krea2FilterBypass 接入 Krea2 环境。
+- UI：LoRA 行、“释放显存”左边新增 `显存卸载` 复选框；勾选状态存入 `配置.json` 的 `low_vram_launch`；切换立即保存，并提示“重启 ComfyUI 后生效”。界面加载时恢复上次勾选状态。
+- 启动：`ensure_comfyui()` 在勾选时优先用同目录的 `启动ComfyUI_显存卸载.bat`；不勾选走 profile 的正常 `run_nvidia_gpu.bat`。Krea2 两个 profile 的默认启动脚本改回正常，由该复选框决定是否低显存。
+- 低显存脚本：C 盘与 E 盘各建一个，实际参数为 `--lowvram --disable-smart-memory --reserve-vram 2 --cpu-vae --cache-none`。本机 ComfyUI 0.48 不支持截图里的 `--auto-offload` 与 `--model-cache-size`（`--help` 已确认），所以采用受支持的等效项。
+- 实测：用低显存脚本启动 C 盘 ComfyUI 成功（命令参数已核对）；低显存模式下 Cat Tower + BArtstyle + FilterBypass、1024×1024、8 步，38.3 秒生成成功。当前“显存卸载”为勾选状态，ComfyUI 正按低显存参数运行。
+- Krea2 LoRA：已下载 `BArtstyle-KREA2-V2-1024.safetensors`（蔚蓝档案画风，HF 公开，895.1MiB）、`himitsu_c1-st4000.safetensors`（Himitsu 画师风格，ModelScope，223.8MiB，SHA256 与候选一致）、`krea2filterbypass3.safetensors`（Civitai/HF 过滤绕过 160 字节 diff，SHA256 与 Civitai 一致）。
+- LoRA 误识别修正：收紧 Krea2 键名规则，只认 `transformer.` 开头或 `text_fusion`，不会再被 SDXL 的 `transformer_blocks` 误判。最终过滤核对：Krea2 3 个（BArtstyle / Himitsu / FilterBypass），Anima 9 个，C 盘 SDXL 2 个、E 盘 SDXL 26 个，互不串用。
+- 备份：`06_备份与归档\Krea2升级前备份_20261223_205130`；旧 exe 已备份在其中的 `批量生图.exe`。
+- 部署：新 exe SHA256 `89a204793801611459e10cdefaf7f445759424f218a32c6eb547942b2e546e82`；`--smoke` 退出 0；C 盘更新，E 盘镜像未动。
+
+## Krea 2 双模型支持 + Krea2 LoRA 家族隔离（2026-12-23 晚）
+
+- 需求：把本机两个 Krea 2 模型接入批量生图；不同底模的 LoRA 不串用（SDXL / Anima / Krea2 分开）。
+- `auto_gen.py`：新增 `build_krea2_graph()`：`UNETLoader + CLIPLoader(type=krea2) + VAELoader + CLIPTextEncode + KSampler + LoraLoaderModelOnly`；`build_graph()` 按 `engine=krea2` 分流；双人项目走合并提示词，RS 采样明确拒绝；Krea2 LoRA 只接模型侧。
+- `gui.py`：新增两个 Krea2 Profile：官方 Turbo 13G（8 步、CFG1.0、euler/simple）与 Cat Tower INT4（12 步、CFG1.0、er_sde/simple）；Krea2 使用 `启动ComfyUI_Krea2_8GB.bat`。LoRA 家族新增 `krea2`；按 metadata 的 `krea2` / 文件名 / `transformer.*` / `text_fusion` 键识别，Krea2 环境不显示 Anima/SDXL LoRA，未知文件不混入；RS 角色 LoRA 按钮在 Krea2 下禁用。
+- 配置：当前 `配置.json` 已加入 5 个 Profile；Krea2 官方 13G 与 Cat Tower 小模型各自参数独立。
+- 测试：`py_compile` 通过；`--smoke` 退出 0；Krea2 Cat Tower、1024×1024、8 步真实生成成功（21.3 秒，`krea2_app_test_00001_.png`）；Krea2 LoRA 列表当前为空，Anima/SDXL LoRA 均未串入。
+- 备份：`06_备份与归档\Krea2升级前备份_20261223_205130`（源码、配置、旧 exe、文档）；旧版 ComfyUI 模型未动。
+- 部署：新 exe SHA256 `908bd11f3db7586aae1aadbfc9ad415286c23a032239cdf7152c35b88c4d7f17`，C 盘更新；E 盘镜像未动。
+
 ## LoRA 行新增“释放显存”按钮（2026-12-23 晚）
 
 - 需求：在 LoRA 选择区左侧（截图红框位置）加“释放显存”，方便出图后快速卸载模型、腾出显存。
