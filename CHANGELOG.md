@@ -1,5 +1,13 @@
 # 更新记录
 
+## LoRA 行新增“释放显存”按钮（2026-12-23 晚）
+
+- 需求：在 LoRA 选择区左侧（截图红框位置）加“释放显存”，方便出图后快速卸载模型、腾出显存。
+- 界面：`LoRA：` 行、`选择...` 左边新增 `释放显存` 按钮，tooltip 说明“向已配置 ComfyUI 发送 /free；生成/队列运行中请先停止”。
+- 逻辑：`free_vram()` 收集所有 profile 的服务器地址（去重），向每个 `/free` POST `{"unload_models": true, "free_memory": true}`；任一个成功就记录“已请求释放显存”并把状态设为“显存已释放”，不刷未连接环境的失败提示；全部失败才弹窗。正在生成或队列运行中直接拦截，避免打断任务。`auto_gen.post_no_content()` 用于 `/free` 返回空响应体的情况。
+- 测试：`py_compile` 通过；C 盘 `/free` 实际返回 200；离屏验证按钮文本和向 8188/8189 两个地址发送参数；真实 exe `--smoke` 退出 0。
+- 部署：旧 exe `批量生图_old_freevram_20261223_195112.exe`；新 exe `6489D3B08048F0A0DA88BBBA97D35EA7CB2B221B2A6568FA995BF1A60E975889`；C 盘更新，E 盘镜像未动。
+
 ## Anima Base v1.0 支持 + LoRA 按模型分类（2026-12-23 晚）
 
 - 需求：现有程序支持 Anima；选中 Anima 环境时，LoRA 弹窗绝不显示 SDXL / Illustrious 的 LoRA；原有项目、队列、LoRA 记忆和 SDXL 逻辑不动。

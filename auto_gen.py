@@ -92,6 +92,15 @@ def post_json(url, payload):
         return json.loads(r.read().decode("utf-8"))
 
 
+def post_no_content(url, payload, timeout=60):
+    """POST JSON and ignore the response body (ComfyUI /free returns empty 200)."""
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        r.read()
+    return True
+
+
 def build_graph(cfg, prompt, negative, seed, prefix):
     if str(cfg.get("engine") or "sdxl").strip().lower() == "anima":
         return build_anima_graph(cfg, prompt, negative, seed, prefix)

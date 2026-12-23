@@ -2389,6 +2389,10 @@ class MainWindow(QMainWindow):
         self.lbl_loras = QLabel("无（未启用）")
         self.lbl_loras.setWordWrap(True)
         lora_row.addWidget(self.lbl_loras, 1)
+        self.btn_free_vram = QPushButton("释放显存")
+        self.btn_free_vram.setToolTip("向已配置的 ComfyUI 发送 /free，卸载模型并清空显存；生成/队列运行中请先停止")
+        self.btn_free_vram.clicked.connect(self.free_vram)
+        lora_row.addWidget(self.btn_free_vram)
         btn_lora = QPushButton("选择...")
         btn_lora.clicked.connect(self.choose_loras)
         lora_row.addWidget(btn_lora)
@@ -2624,6 +2628,38 @@ class MainWindow(QMainWindow):
             self.update_lora_label()
             self.save_config()
             self.refresh_queue_list()
+
+    def free_vram(self):
+        """向所有已配置的 ComfyUI 发送 /free，卸载模型并清空显存。"""
+        if (self.worker and self.worker.isRunning()) or getattr(self, "queue_running", False):
+            QMessageBox.information(self, "释放显存", "正在生成或队列运行中，请先停止再释放显存。")
+            return
+        servers = []
+        for prof in self.cfg.get("profiles") or []:
+            server = str(prof.get("server") or "").strip().rstrip("/")
+            if server and server not in servers:
+                servers.append(server)
+        if not servers:
+            QMessageBox.warning(self, "释放显存", "当前没有配置 ComfyUI 服务器。")
+            return
+        done = []
+        failed = []
+        for server in servers:
+            try:
+                auto_gen.post_no_content(
+                    server + "/free",
+                    {"unload_models": True, "free_memory": True},
+                    timeout=10,
+                )
+                done.append(server)
+            except Exception as e:
+                failed.append("%s（%s）" % (server, e))
+        if done:
+            self.append_log("已请求释放显存：%s" % "、".join(done))
+            self.lbl_status.setText("显存已释放")
+        if not done:
+            self.append_log("[提示] 没有连上任何 ComfyUI：%s" % "；".join(failed))
+            QMessageBox.warning(self, "释放显存", "没有连上任何 ComfyUI：\n\n%s" % "\n".join(failed))
 
     def update_lora_label(self):
         try:
