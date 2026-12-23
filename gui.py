@@ -13,6 +13,7 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -132,6 +133,7 @@ def default_profiles():
         {
             "name": "Animagine XL 4.0（本地 8188）",
             "server": "http://127.0.0.1:8188",
+            "engine": "sdxl",
             "checkpoint": "animagine-xl-4.0.safetensors",
             "comfy_output": os.path.join(APP_DIR, "ComfyUI", "ComfyUI", "output"),
             "output_dir": "",
@@ -141,11 +143,31 @@ def default_profiles():
         {
             "name": "WAI-illustrious v17（本地 8189）",
             "server": "http://127.0.0.1:8189",
+            "engine": "sdxl",
             "checkpoint": "waiIllustriousSDXL_v170.safetensors",
             "comfy_output": os.path.join(APP_DIR, "出图", "未同步"),
             "output_dir": os.path.join(APP_DIR, "出图", "未同步"),
             "start_bat": os.path.join(APP_DIR, "ComfyUI", "run_nvidia_gpu.bat"),
             "loras": [],
+        },
+        {
+            "name": "Anima Base v1.0（C盘 · 8188）",
+            "server": "http://127.0.0.1:8188",
+            "engine": "anima",
+            "checkpoint": "anima-base-v1.0.safetensors",
+            "comfy_output": os.path.join(APP_DIR, "ComfyUI", "ComfyUI", "output"),
+            "output_dir": "",
+            "start_bat": os.path.join(APP_DIR, "ComfyUI", "run_nvidia_gpu.bat"),
+            "anima_unet": "anima-base-v1.0.safetensors",
+            "anima_clip": "qwen_3_06b_base.safetensors",
+            "anima_vae": "qwen_image_vae.safetensors",
+            "ui_width": 1024,
+            "ui_height": 1024,
+            "ui_steps": 30,
+            "ui_cfg": 4.0,
+            "loras": [],
+            "single_default_loras": [],
+            "project_loras": {},
         },
     ]
 
@@ -263,9 +285,168 @@ def server_loras(server):
 
 
 def available_loras(prof):
+    """只返回当前 profile 引擎可用的 LoRA（Anima 与 SDXL/Illustrious 严格隔离）。"""
+    engine = profile_engine(prof)
     names = set(scan_loras(prof))
     names.update(server_loras(prof.get("server", "")))
-    return sorted(names, key=str.lower)
+    out = []
+    for name in names:
+        family = lora_family_by_name(name, prof)
+        if family is None:
+            # 服务端列表里但本地找不到的文件：SDXL 环境保留兼容行为，Anima 不混入。
+            if engine != "anima":
+                out.append(name)
+        elif lora_family_allowed(family, engine):
+            out.append(name)
+    return sorted(out, key=str.lower)
+
+
+LORA_FAMILY_SDXL = "sdxl"
+LORA_FAMILY_ANIMA = "anima"
+LORA_FAMILY_OTHER = "other"
+_LORA_HEADER_CACHE = {}
+_ANIMA_LORA_RX = re.compile(
+    r"lora_unet_(?:llm_adapter|blocks[._-]?\d+[._-]?(?:self_attn|cross_attn|mlp|adaln))",
+    re.I,
+)
+_SDXL_LORA_RX = re.compile(
+    r"lora_(?:unet[._-](?:input_blocks|output_blocks|middle_block|time_embed|label_emb|down_blocks|up_blocks)|te1_|te2_)",
+    re.I,
+)
+
+
+def profile_engine(prof):
+    """当前环境的底模引擎；旧配置没有 engine 字段时按 SDXL 处理。"""
+    e = str((prof or {}).get("engine") or "").strip().lower()
+    if e in ("illustrious", "sd_xl", "stable-diffusion-xl"):
+        return LORA_FAMILY_SDXL
+    return e or LORA_FAMILY_SDXL
+
+
+def engine_display_name(engine):
+    e = str(engine or "").strip().lower()
+    if e == LORA_FAMILY_ANIMA:
+        return "Anima"
+    if e in (LORA_FAMILY_SDXL, "illustrious"):
+        return "SDXL / Illustrious"
+    return e.upper() or "SDXL"
+
+
+PROFILE_UI_KEYS = (
+    ("width", "ui_width", int),
+    ("height", "ui_height", int),
+    ("steps", "ui_steps", int),
+    ("cfg", "ui_cfg", float),
+)
+
+
+def ensure_profile_ui_fields(prof, cfg):
+    """旧配置没有按环境保存尺寸/步数时，用当前全局值补齐。"""
+    for key, ui_key, cast in PROFILE_UI_KEYS:
+        if ui_key in prof:
+            continue
+        try:
+            prof[ui_key] = cast(cfg.get(key))
+        except (TypeError, ValueError):
+            pass
+
+
+def apply_profile_ui_to_cfg(prof, cfg):
+    """让 cfg 的宽高/步数/CFG 跟随当前环境的独立设置。"""
+    for key, ui_key, cast in PROFILE_UI_KEYS:
+        if ui_key in prof:
+            try:
+                cfg[key] = cast(prof.get(ui_key))
+            except (TypeError, ValueError):
+                pass
+
+
+def lora_family_allowed(family, engine):
+    e = str(engine or "").strip().lower()
+    if e == LORA_FAMILY_ANIMA:
+        return family == LORA_FAMILY_ANIMA
+    if e in (LORA_FAMILY_SDXL, "illustrious"):
+        return family == LORA_FAMILY_SDXL
+    return family == e
+
+
+def _safetensors_header(path):
+    try:
+        st = os.stat(path)
+        key = (os.path.normcase(os.path.abspath(path)), int(st.st_mtime_ns), int(st.st_size))
+        if key in _LORA_HEADER_CACHE:
+            return _LORA_HEADER_CACHE[key]
+    except OSError:
+        return None
+    header = None
+    try:
+        with open(path, "rb") as f:
+            prefix = f.read(8)
+            if len(prefix) != 8:
+                raise ValueError("bad safetensors prefix")
+            size = struct.unpack("<Q", prefix)[0]
+            if size <= 0 or size > 128 * 1024 * 1024:
+                raise ValueError("bad safetensors header size")
+            header = json.loads(f.read(size).decode("utf-8"))
+            if not isinstance(header, dict):
+                header = None
+    except Exception:
+        header = None
+    _LORA_HEADER_CACHE[key] = header
+    return header
+
+
+def lora_family_from_path(path):
+    """按 safetensors 头识别家族；读不到头时旧格式（ckpt/pt）按 SDXL 兜底。"""
+    header = _safetensors_header(path)
+    if header is None:
+        return LORA_FAMILY_SDXL if str(path).lower().endswith((".ckpt", ".pt", ".pth", ".bin")) else LORA_FAMILY_OTHER
+    meta = header.get("__metadata__")
+    meta = meta if isinstance(meta, dict) else {}
+    arch = str(meta.get("modelspec.architecture") or "").lower()
+    base = str(meta.get("ss_base_model_version") or "").lower()
+    if "anima" in arch or "anima" in base:
+        return LORA_FAMILY_ANIMA
+    keys = [k for k in header.keys() if k != "__metadata__"]
+    joined = "\n".join(keys)
+    # Anima DiT LoRA keys (e.g. lora_unet_blocks_0_cross_attn_*), including
+    # llm_adapter blocks in newer Anima training.
+    if _ANIMA_LORA_RX.search(joined):
+        return LORA_FAMILY_ANIMA
+    if "stable-diffusion-xl" in arch or "sdxl" in base or _SDXL_LORA_RX.search(joined):
+        return LORA_FAMILY_SDXL
+    return LORA_FAMILY_OTHER
+
+
+def lora_family_by_name(name, prof):
+    """按当前环境的 LoRA 目录查找并分类；文件不在本地时返回 None。"""
+    try:
+        d = profile_lora_dir(prof)
+        rel = str(name or "").strip().replace("\\", "/")
+        if not d or not rel:
+            return None
+        path = os.path.join(d, *[part for part in rel.split("/") if part not in ("", ".")])
+        if not os.path.isfile(path):
+            return None
+        return lora_family_from_path(path)
+    except Exception:
+        return None
+
+
+def filter_lora_entries(entries, prof):
+    """清理出当前引擎可用的 LoRA 条目；缺失文件保留，避免因临时断盘丢失配置。"""
+    out = []
+    engine = profile_engine(prof)
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        name = _lora_dict_name(entry)
+        if not name:
+            continue
+        family = lora_family_by_name(name, prof)
+        if family is None or lora_family_allowed(family, engine):
+            out.append(copy.deepcopy(entry))
+    return out
 
 
 DEFAULT_PROJECT_LORA_SPECS = (
@@ -293,11 +474,8 @@ def ensure_single_default_loras(prof):
     if not isinstance(d, list):
         d = default_project_loras(prof)
         prof["single_default_loras"] = d
-    cleaned = []
-    for entry in d:
-        if isinstance(entry, dict) and _lora_dict_name(entry):
-            cleaned.append(copy.deepcopy(entry))
-    if len(cleaned) != len(d):
+    cleaned = filter_lora_entries(d, prof)
+    if cleaned != prof.get("single_default_loras"):
         prof["single_default_loras"] = cleaned
     return prof["single_default_loras"]
 
@@ -509,6 +687,8 @@ def load_base_config():
     cfg["profiles"] = profs
     # LoRA 列表（挂在每个环境下面，C/E 各自独立）
     for p in profs:
+        p.setdefault("engine", "sdxl")
+        ensure_profile_ui_fields(p, cfg)
         cleaned = []
         for l in (p.get("loras") or []):
             if isinstance(l, dict) and str(l.get("name") or "").strip():
@@ -518,10 +698,19 @@ def load_base_config():
                     st = 0.8
                 cleaned.append({"name": str(l["name"]).strip(), "strength": st,
                                 "note": str(l.get("note") or "").strip()})
-        p["loras"] = cleaned
+        # 按当前底模过滤历史 LoRA 配置，Anima 与 SDXL 不互相泄露。
+        p["loras"] = filter_lora_entries(cleaned, p)
+        if isinstance(p.get("single_default_loras"), list):
+            p["single_default_loras"] = filter_lora_entries(p.get("single_default_loras"), p)
+        store = p.get("project_loras")
+        if isinstance(store, dict):
+            for name, vals in list(store.items()):
+                if isinstance(vals, list):
+                    store[name] = filter_lora_entries(vals, p)
     if "profile" not in cfg:
         cfg["profile"] = 1 if "8189" in str(cfg.get("server", "")) else 0
     cfg["profile"] = max(0, min(int(cfg.get("profile") or 0), len(profs) - 1))
+    apply_profile_ui_to_cfg(profs[cfg["profile"]], cfg)
     cfg.setdefault("custom_output_dir", "")
     # ---- 新结构：projects = [{name, characters:[{name/prompt/negative/count/enabled}]}] ----
     # 旧结构 characters = [{name, prompts:[...]}] 会自动迁移成 项目→人物
@@ -958,16 +1147,19 @@ class LoraDragHandle(QLabel):
 
 class LoraDialog(QDialog):
     def __init__(self, parent, names, selected, lora_dir="", notes=None, single=False,
-                 allow_defaults=False, defaults=None):
+                 allow_defaults=False, defaults=None, model_label="", blocked_names=None):
         super().__init__(parent)
         self.single = bool(single)
         self.allow_defaults = bool(allow_defaults) and not self.single
+        self.model_label = str(model_label or "").strip()
+        self.blocked_names = {str(x) for x in (blocked_names or [])}
+        suffix = ("（%s）" % self.model_label) if self.model_label else ""
         if self.single:
-            self.setWindowTitle("选择角色 LoRA（单选）")
+            self.setWindowTitle("选择角色 LoRA（单选）" + suffix)
         elif self.allow_defaults:
-            self.setWindowTitle("选择 LoRA（单人项目默认）")
+            self.setWindowTitle("选择 LoRA（单人项目默认）" + suffix)
         else:
-            self.setWindowTitle("选择 LoRA")
+            self.setWindowTitle("选择 LoRA" + suffix)
         self.resize(1000, 620)
         self.setStyleSheet("""
             QCheckBox { font-size: 14px; color: #222; }
@@ -990,7 +1182,7 @@ class LoraDialog(QDialog):
         note_map = dict(notes or {})
         for l in selected or []:
             n = str(l.get("name") or "").strip()
-            if n:
+            if n and n not in self.blocked_names:
                 try:
                     sel[n] = float(l.get("strength", 0.8))
                 except (TypeError, ValueError):
@@ -1000,7 +1192,7 @@ class LoraDialog(QDialog):
         if self.allow_defaults:
             for l in defaults or []:
                 n = str(l.get("name") or "").strip()
-                if n:
+                if n and n not in self.blocked_names:
                     try:
                         dflt[n] = float(l.get("strength", 0.8))
                     except (TypeError, ValueError):
@@ -1011,7 +1203,7 @@ class LoraDialog(QDialog):
         if self.single and len(sel) > 1:
             first = next(iter(sel))
             sel = {first: sel[first]}
-        all_names = list(names)
+        all_names = [n for n in names if n not in self.blocked_names]
         for n in sel:
             if n not in all_names:
                 all_names.append(n)
@@ -1031,6 +1223,8 @@ class LoraDialog(QDialog):
         else:
             tip_text = ("勾选要启用的 LoRA，设强度（建议 0.6–0.9），可填备注（触发词/底模/版本/来源）。触发词要写进人物提示词里。\n"
                         "LoRA 目录：" + (lora_dir or "（未找到）"))
+        if self.model_label:
+            tip_text = ("当前模型引擎：%s；只显示该模型可用的 LoRA（其他模型已自动过滤）。\n" % self.model_label) + tip_text
         tip = QLabel(tip_text)
         tip.setWordWrap(True)
         layout.addWidget(tip)
@@ -2317,7 +2511,7 @@ class MainWindow(QMainWindow):
             name = project_name if project_name is not None else self._current_project_name()
             if not name:
                 return
-            loras = copy.deepcopy(prof.get("loras") or [])
+            loras = filter_lora_entries(prof.get("loras") or [], prof)
             if not self._project_name_is_multi(name):
                 defaults = ensure_single_default_loras(prof)
                 loras = split_single_defaults(loras, defaults)
@@ -2345,10 +2539,10 @@ class MainWindow(QMainWindow):
             name = project_name if project_name is not None else self._current_project_name()
             store = prof.setdefault("project_loras", {})
             if self._project_name_is_multi(name):
-                prof["loras"] = copy.deepcopy(store.get(name, []))
+                prof["loras"] = copy.deepcopy(filter_lora_entries(store.get(name, []), prof))
             else:
                 defaults = ensure_single_default_loras(prof)
-                normal = split_single_defaults(store.get(name, []), defaults)
+                normal = split_single_defaults(filter_lora_entries(store.get(name, []), prof), defaults)
                 store[name] = normal
                 prof["loras"] = merge_single_loras(defaults, normal)
         except Exception:
@@ -2364,12 +2558,13 @@ class MainWindow(QMainWindow):
             store = prof.setdefault("project_loras", {})
             if self._project_name_is_multi(name):
                 if name in store:
-                    prof["loras"] = copy.deepcopy(store[name])
+                    prof["loras"] = copy.deepcopy(filter_lora_entries(store[name], prof))
                 else:
-                    store[name] = copy.deepcopy(prof.get("loras") or [])
+                    store[name] = filter_lora_entries(prof.get("loras") or [], prof)
+                    prof["loras"] = copy.deepcopy(store[name])
             else:
                 defaults = ensure_single_default_loras(prof)
-                normal = split_single_defaults(store.get(name, []), defaults)
+                normal = split_single_defaults(filter_lora_entries(store.get(name, []), prof), defaults)
                 store[name] = normal
                 prof["loras"] = merge_single_loras(defaults, normal)
         except Exception:
@@ -2378,17 +2573,20 @@ class MainWindow(QMainWindow):
     def choose_loras(self):
         idx = self.model_combo.currentIndex()
         prof = self.cfg["profiles"][idx]
+        model_label = engine_display_name(profile_engine(prof))
         lora_dir = profile_lora_dir(prof)
         names = available_loras(prof)
         is_multi = bool(0 <= self.pidx < len(self.projects) and _is_multi_project(self.projects[self.pidx]))
         if is_multi:
-            selected = prof.get("loras") or []
+            selected = filter_lora_entries(prof.get("loras") or [], prof)
             if not names and not selected:
                 QMessageBox.information(
                     self, "没有 LoRA",
                     "当前环境没有找到 LoRA 文件。\n\n把 .safetensors 放到：\n%s\n\n放好后重新点「选择...」。" % (lora_dir or "（未找到 LoRA 目录）"))
                 return
-            dlg = LoraDialog(self, names, selected, lora_dir, notes=load_lora_notes())
+            dlg = LoraDialog(self, names, selected, lora_dir, notes=load_lora_notes(),
+                             model_label=model_label,
+                             blocked_names=set(scan_loras(prof)) - set(names))
             if dlg.exec() == QDialog.Accepted:
                 prof["loras"] = dlg.result_loras()
                 merged = load_lora_notes()
@@ -2402,14 +2600,15 @@ class MainWindow(QMainWindow):
         name = self._current_project_name()
         defaults = ensure_single_default_loras(prof)
         store = prof.setdefault("project_loras", {})
-        normal = split_single_defaults(store.get(name, []), defaults)
+        normal = split_single_defaults(filter_lora_entries(store.get(name, []), prof), defaults)
         if not names and not normal and not defaults:
             QMessageBox.information(
                 self, "没有 LoRA",
                 "当前环境没有找到 LoRA 文件。\n\n把 .safetensors 放到：\n%s\n\n放好后重新点「选择...」。" % (lora_dir or "（未找到 LoRA 目录）"))
             return
         dlg = LoraDialog(self, names, normal, lora_dir, notes=load_lora_notes(),
-                         allow_defaults=True, defaults=defaults)
+                         allow_defaults=True, defaults=defaults, model_label=model_label,
+                         blocked_names=set(scan_loras(prof)) - set(names))
         if dlg.exec() == QDialog.Accepted:
             active = dlg.result_active_loras()
             defaults_new = dlg.result_default_loras()
@@ -2430,7 +2629,7 @@ class MainWindow(QMainWindow):
         try:
             idx = self.model_combo.currentIndex()
             prof = self.cfg["profiles"][idx]
-            loras = prof.get("loras") or []
+            loras = filter_lora_entries(prof.get("loras") or [], prof)
             if loras:
                 self.lbl_loras.setText("、".join(
                     "%s ×%.2f" % (l.get("name", "?"), float(l.get("strength", 0.8) or 0)) for l in loras))
@@ -2438,7 +2637,8 @@ class MainWindow(QMainWindow):
             else:
                 self.lbl_loras.setText("")
                 self.lbl_loras.setStyleSheet("")
-            tips = ["LoRA 目录：" + (profile_lora_dir(prof) or "（未找到）")]
+            tips = ["当前模型引擎：" + engine_display_name(profile_engine(prof)),
+                    "LoRA 目录：" + (profile_lora_dir(prof) or "（未找到）")]
             shared_notes = load_lora_notes()
             for l in loras:
                 tip_line = "%s ×%.2f" % (l.get("name", "?"), float(l.get("strength", 0.8) or 0))
@@ -2569,15 +2769,59 @@ class MainWindow(QMainWindow):
         suffix = "（下一次开始生成生效）" if (self.worker and self.worker.isRunning()) else ""
         self.append_log("断点续跑：%s%s" % ("开启" if checked else "关闭", suffix))
 
+    def _current_profile_engine(self):
+        try:
+            return profile_engine(self.cfg["profiles"][int(self.model_combo.currentIndex())])
+        except Exception:
+            return "sdxl"
+
+    def _save_current_profile_ui(self, prof):
+        """把顶部宽高/步数/CFG 存到当前环境，切换环境时可恢复。"""
+        try:
+            prof["ui_width"] = int(self.sp_w.value())
+            prof["ui_height"] = int(self.sp_h.value())
+            prof["ui_steps"] = int(self.sp_steps.value())
+            prof["ui_cfg"] = float(self.sp_cfg.value())
+        except Exception:
+            pass
+
+    def _apply_profile_ui_widgets(self, prof):
+        """恢复某环境自己的推荐参数（Anima 为 1024² / 30步 / CFG4）。"""
+        for key, ui_key, cast in PROFILE_UI_KEYS:
+            if ui_key not in prof:
+                continue
+            try:
+                value = cast(prof.get(ui_key))
+            except (TypeError, ValueError):
+                continue
+            if key == "width":
+                self.sp_w.setValue(value)
+            elif key == "height":
+                self.sp_h.setValue(value)
+            elif key == "steps":
+                self.sp_steps.setValue(value)
+            elif key == "cfg":
+                self.sp_cfg.setValue(value)
+            self.cfg[key] = value
+
     def on_model_changed(self, idx):
         if self._loading or idx < 0:
             return
         old_idx = int(self.cfg.get("profile", 0))
+        old_prof = self.cfg["profiles"][old_idx]
+        self._save_current_profile_ui(old_prof)
         self._store_project_lora(old_idx, self._current_project_name())
         self.cfg["profile"] = idx
+        new_prof = self.cfg["profiles"][idx]
+        self._apply_profile_ui_widgets(new_prof)
         self._load_project_lora(idx, self._current_project_name())
         self.update_output_display()
         self.update_lora_label()
+        try:
+            self._update_multi_mode_ui()
+            self._update_multi_side_lora_buttons()
+        except Exception:
+            pass
         self.save_config()
         self.refresh_queue_list()
 
@@ -2930,6 +3174,7 @@ class MainWindow(QMainWindow):
         self._load_multi_group(gi)
 
     def _update_multi_side_lora_buttons(self):
+        anima = (self._current_profile_engine() == "anima")
         for side, name, btn in (
             ("left", getattr(self, "multi_left_lora_name", ""), getattr(self, "multi_left_lora_btn", None)),
             ("right", getattr(self, "multi_right_lora_name", ""), getattr(self, "multi_right_lora_btn", None)),
@@ -2937,6 +3182,11 @@ class MainWindow(QMainWindow):
             if btn is None:
                 continue
             name = str(name or "").strip()
+            if anima:
+                btn.setText("（Anima 不支持 RS）")
+                btn.setToolTip("Anima 当前只支持双人合并提示词；RS 角色 LoRA 不会在 Anima 环境中生效。")
+                btn.setEnabled(False)
+                continue
             btn.setText(name or "（无）")
             btn.setToolTip(
                 "当前%s角色 LoRA：%s\n点击打开 LoRA 预览选择窗口（带预览图/备注/强度；每侧选 1 个）。"
@@ -2953,6 +3203,12 @@ class MainWindow(QMainWindow):
             prof = self.cfg["profiles"][idx]
         except Exception:
             return
+        if profile_engine(prof) == "anima":
+            QMessageBox.information(
+                self, "角色 LoRA",
+                "Anima 模式暂不支持 RS 双人角色 LoRA。\n\n"
+                "请把双人布局改成“合并提示词”，或切回 SDXL / Illustrious 环境使用 RS 模式。")
+            return
         lora_dir = profile_lora_dir(prof)
         try:
             names = available_loras(prof)
@@ -2962,14 +3218,18 @@ class MainWindow(QMainWindow):
         cur_name = str(getattr(self, "multi_left_lora_name" if is_left else "multi_right_lora_name", "") or "").strip()
         spin = self.multi_left_lora_strength if is_left else self.multi_right_lora_strength
         cur_strength = float(spin.value())
-        selected = [{"name": cur_name, "strength": cur_strength}] if cur_name else []
+        selected = []
+        if cur_name:
+            selected = filter_lora_entries([{"name": cur_name, "strength": cur_strength}], prof)
         if not names and not selected:
             QMessageBox.information(
                 self, "没有 LoRA",
                 "当前环境没有找到 LoRA 文件。\n\n把 .safetensors 放到：\n%s\n\n放好后重新点角色的 LoRA 按钮。"
                 % (lora_dir or "（未找到 LoRA 目录）"))
             return
-        dlg = LoraDialog(self, names, selected, lora_dir, notes=load_lora_notes(), single=True)
+        dlg = LoraDialog(self, names, selected, lora_dir, notes=load_lora_notes(), single=True,
+                         model_label=engine_display_name(profile_engine(prof)),
+                         blocked_names=set(scan_loras(prof)) - set(names))
         if dlg.exec() != QDialog.Accepted:
             return
         result = dlg.result_loras()
@@ -2993,11 +3253,12 @@ class MainWindow(QMainWindow):
         mode = str(self.multi_mode.currentData() or "merged")
         regional = (mode == "regional")
         rs = (mode == "rs")
+        anima = (self._current_profile_engine() == "anima")
         self.multi_split.setEnabled(regional or rs)
         self.multi_global.setEnabled(regional)
         for w in (self.multi_left_lora_btn, self.multi_right_lora_btn,
                   self.multi_left_lora_strength, self.multi_right_lora_strength):
-            w.setEnabled(rs)
+            w.setEnabled(rs and not anima)
         if rs:
             self.multi_split.setToolTip("RS 模式：左/上角色区域所占百分比（依构图左右或上下）；默认 50%")
             self.multi_global.setToolTip("仅“左右分区（原生实验）”模式有效；RS 模式不使用这个权重")
@@ -4138,6 +4399,13 @@ class MainWindow(QMainWindow):
         cfg["height"] = int(self.sp_h.value())
         cfg["steps"] = int(self.sp_steps.value())
         cfg["cfg"] = float(self.sp_cfg.value())
+        cur_prof = cfg["profiles"][cfg["profile"]]
+        cur_prof["ui_width"] = cfg["width"]
+        cur_prof["ui_height"] = cfg["height"]
+        cur_prof["ui_steps"] = cfg["steps"]
+        cur_prof["ui_cfg"] = cfg["cfg"]
+        cur_prof.setdefault("engine", "sdxl")
+        cfg["engine"] = profile_engine(cur_prof)
         cfg["resume"] = bool(self.chk_resume.isChecked())
         cfg["projects"] = copy.deepcopy(self.projects)
         cfg["project"] = int(self.pidx)
@@ -4156,7 +4424,15 @@ class MainWindow(QMainWindow):
         cfg = self.collect_config()
         prof = pick_profile(cfg)
         cfg["server"] = prof.get("server", cfg["server"])
-        cfg["checkpoint"] = prof.get("checkpoint", cfg["checkpoint"])
+        engine = profile_engine(prof)
+        cfg["engine"] = engine
+        if engine == "anima":
+            cfg["anima_unet"] = str(prof.get("anima_unet") or "anima-base-v1.0.safetensors").strip()
+            cfg["anima_clip"] = str(prof.get("anima_clip") or "qwen_3_06b_base.safetensors").strip()
+            cfg["anima_vae"] = str(prof.get("anima_vae") or "qwen_image_vae.safetensors").strip()
+            cfg["checkpoint"] = str(prof.get("checkpoint") or cfg["anima_unet"])
+        else:
+            cfg["checkpoint"] = prof.get("checkpoint", cfg["checkpoint"])
         comfy_out, target_out = effective_paths(cfg)
         self._server = cfg["server"]
 
@@ -4245,6 +4521,26 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "提示", "没有可生成的内容：请至少填一条正面提示词。")
             return False
 
+        # Anima 目前走单体 / 合并双人图；RS 采样器尚未验证兼容 Anima。
+        if engine == "anima" and is_multi:
+            modes = []
+            for g in (_multi_config(proj).get("groups") or []):
+                if not g.get("enabled", True):
+                    continue
+                if not (str((g.get("left") or {}).get("prompt") or "").strip()
+                        and str((g.get("right") or {}).get("prompt") or "").strip()):
+                    continue
+                modes.append(str(g.get("mode") or "merged").strip().lower())
+            if "rs" in modes:
+                QMessageBox.warning(
+                    self, "Anima 模式",
+                    "Anima 当前只支持单人项目和双人“合并提示词”。\n\n"
+                    "RS 区域采样/左右角色 LoRA 尚未验证与 Anima 兼容。请把双人布局改成“合并提示词”，"
+                    "或切回 SDXL / Illustrious 环境使用 RS 模式。")
+                return False
+            if "regional" in modes:
+                self.append_log("[Anima] 双人“左右分区（实验）”暂不支持，按合并提示词生成。")
+
         # 先确认 ComfyUI 在不在；不在就自动启动
         if not self.ensure_comfyui(cfg, prof):
             QMessageBox.warning(self, "连不上 ComfyUI",
@@ -4253,9 +4549,9 @@ class MainWindow(QMainWindow):
                                 "E盘版双击 E:\\createpicture 里的 启动ComfyUI.lnk（8189）。")
             return False
 
-        # LoRA：按当前环境校验，缺失的跳过
+        # LoRA：按当前环境校验，缺失的跳过（模型家族不匹配的条目不进入图）
         loras_sel = []
-        for l in (prof.get("loras") or []):
+        for l in filter_lora_entries(prof.get("loras") or [], prof):
             name = str(l.get("name") or "").strip()
             if name:
                 try:
@@ -4344,6 +4640,7 @@ class MainWindow(QMainWindow):
         self.lbl_status.setText("生成中 0/%d" % len(jobs))
         self.append_log("—— 开始：%d 张任务 ——" % len(jobs))
         self.append_log("模型：%s" % prof.get("name", ""))
+        self.append_log("引擎：%s" % engine_display_name(engine))
         self.append_log("项目：%s%s" % (pname, "（双人）" if is_multi else ""))
         self.append_log("出图目录：%s" % target_out)
         if is_multi and rs_groups:

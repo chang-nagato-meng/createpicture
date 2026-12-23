@@ -18,7 +18,12 @@
       "output_dir": "",
       "start_bat": "ComfyUI/run_nvidia_gpu.bat",
       "loras": [],
-      "project_loras": {}
+      "project_loras": {},
+      "engine": "sdxl",
+      "ui_width": 1568,
+      "ui_height": 672,
+      "ui_steps": 28,
+      "ui_cfg": 6.0
     },
     {
       "name": "WAI-illustrious v17（本地 8189）",
@@ -28,6 +33,30 @@
       "output_dir": "出图/未同步",
       "start_bat": "ComfyUI/run_nvidia_gpu.bat",
       "loras": [],
+      "project_loras": {},
+      "engine": "sdxl",
+      "ui_width": 1568,
+      "ui_height": 672,
+      "ui_steps": 28,
+      "ui_cfg": 6.0
+    },
+    {
+      "name": "Anima Base v1.0（本地 8188）",
+      "server": "http://127.0.0.1:8188",
+      "engine": "anima",
+      "checkpoint": "anima-base-v1.0.safetensors",
+      "comfy_output": "ComfyUI/ComfyUI/output",
+      "output_dir": "",
+      "start_bat": "ComfyUI/run_nvidia_gpu.bat",
+      "anima_unet": "anima-base-v1.0.safetensors",
+      "anima_clip": "qwen_3_06b_base.safetensors",
+      "anima_vae": "qwen_image_vae.safetensors",
+      "ui_width": 1024,
+      "ui_height": 1024,
+      "ui_steps": 30,
+      "ui_cfg": 4.0,
+      "loras": [],
+      "single_default_loras": [],
       "project_loras": {}
     }
   ],

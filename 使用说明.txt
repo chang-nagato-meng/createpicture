@@ -7,13 +7,14 @@ createpicture 使用说明（公开版）
 更新记录：CHANGELOG.md
 
 本工具是本地 ComfyUI 的批量出图前端；仓库不含模型、ComfyUI 本体、图片或私有提示词。
-当前只支持“单检查点 + LoRA”的 SDXL 生成方式；Anima 等 UNet/CLIP/VAE 分离加载的工作流暂未支持。
-当前版本：2026-12-22（本次生成倒计时、看图器自动播放、图库随机排序）。
+当前支持单检查点 SDXL / Illustrious（CheckpointLoaderSimple）以及 Anima Base v1.0（UNET + Qwen CLIP + Qwen VAE 分离加载）；不导入任意工作流 JSON。
+当前版本：2026-12-23（Anima Base v1.0 支持、LoRA 按模型分类；生成倒计时、看图器自动播放、图库随机排序）。
 
 一、准备
 --------
 1. 安装 ComfyUI Windows 便携版（NVIDIA），解压到 <仓库目录>\ComfyUI\。
 2. 把 SDXL 检查点放进 ComfyUI\ComfyUI\models\checkpoints\。
+   如需 Anima：把 anima-base-v1.0.safetensors 放到 models\diffusion_models\，qwen_3_06b_base.safetensors 放到 models\text_encoders\，qwen_image_vae.safetensors 放到 models\vae\；Anima LoRA 放到 models\loras\。
 3. 复制“配置.example.json”为“配置.json”，按本机修改：
    - profiles[].server / checkpoint / comfy_output / output_dir / start_bat
    - projects / characters 里的提示词与张数
@@ -50,6 +51,8 @@ createpicture 使用说明（公开版）
 四、LoRA
 ---------
 - 每个环境（profile）有自己的 LoRA 目录/可用列表。
+- **LoRA 按模型分类**：程序读取 safetensors 文件头，自动区分 Anima / SDXL·Illustrious / 其他架构。选中 Anima 环境时只显示 Anima LoRA（例如 Grok Girl），其他模型的 LoRA 不显示也不会生成；选中 SDXL/Illustrious 环境时隐藏 Anima LoRA。弹窗标题和提示会标出当前模型引擎。
+- **Anima 环境**：名称“Anima Base v1.0（C盘 · 8188）”，默认 1024×1024、30 步、CFG 4；采样固定 `er_sde`/`simple`。切到 Anima 后宽高/步数/CFG 自动换成这套推荐值，切回 WAI/Animagine 会恢复原值。Anima 双人只支持“合并提示词”；RS 区域采样和左右角色 LoRA 尚未验证，会在启动前拦截。
 - LoRA 选择按“环境 + 项目”记忆：切项目、切环境自动恢复各自上次的组合。单人项目的项目级 LoRA 弹窗新增「默认」框：绿色=默认选中，白色=未选中；默认项对所有单人项目生效，普通勾选只对当前单人项目生效；每行默认和普通只能选一个。初始默认是 `fingers_adjuster_illustrious2.0stable_v1.0` ×0.55 + `highresbodyfix_v1` ×0.55（当前环境有这两个文件时），可在弹窗改；双人项目不显示默认框，LoRA 逻辑不变。
 - 每个项目切过去会加载当前环境的 LoRA 记忆；新项目按默认/当前环境规则初始化，选一次后记住；队列行会显示当前环境该项目生效的 LoRA（单人项目会合并默认项）。
 - 支持多个 LoRA 叠加、强度、备注、预览缩略图。

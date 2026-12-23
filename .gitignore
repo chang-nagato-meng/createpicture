@@ -1,5 +1,8 @@
 # 大件 / 运行时（不进 Git）
 ComfyUI/
+build/
+*.spec
+
 waifu2x/
 出图/
 待上传/

@@ -138,6 +138,10 @@ def parse_comfy_graph(graph):
                 result["model"] = str(ni.get("ckpt_name") or "")
                 cur = None
                 break
+            elif ct in ("UNETLoader", "UnetLoaderGGUF"):
+                result["model"] = str(ni.get("unet_name") or "")
+                cur = None
+                break
             else:
                 cur = _link_target(ni.get("model"))
         if loras_chain:
@@ -168,6 +172,9 @@ def parse_comfy_graph(graph):
             node = nodes[nid]
             if str(node.get("class_type", "")).startswith("CheckpointLoader"):
                 result["model"] = str((node.get("inputs") or {}).get("ckpt_name") or "")
+                break
+            if str(node.get("class_type", "")) in ("UNETLoader", "UnetLoaderGGUF"):
+                result["model"] = str((node.get("inputs") or {}).get("unet_name") or "")
                 break
 
     if result["params"]["width"] is None or result["params"]["height"] is None:
@@ -351,13 +358,20 @@ def build_run_meta(cfg, job, seed, prompt_id, image_path, profile_name=None):
     if multi and str(multi.get("mode") or "").strip().lower() == "rs":
         meta_width = _rs_dim(meta_width)
         meta_height = _rs_dim(meta_height)
+    sampler_name = str(cfg.get("sampler_name") or "euler_ancestral")
+    scheduler = str(cfg.get("scheduler") or "normal")
+    if str(cfg.get("engine") or "sdxl").strip().lower() == "anima":
+        # Anima graph always uses ER-SDE + simple, independent of the UI's
+        # SDXL defaults; avoid recording SDXL sampler values in sidecars.
+        sampler_name = "er_sde"
+        scheduler = "simple"
     params = {
         "width": _num(meta_width),
         "height": _num(meta_height),
         "steps": _num(cfg.get("steps")),
         "cfg": _num(cfg.get("cfg")),
-        "sampler_name": str(cfg.get("sampler_name") or "euler_ancestral"),
-        "scheduler": str(cfg.get("scheduler") or "normal"),
+        "sampler_name": sampler_name,
+        "scheduler": scheduler,
         "denoise": 1.0,
     }
     return {

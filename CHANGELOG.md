@@ -1,5 +1,15 @@
 # 更新记录
 
+## Anima Base v1.0 支持 + LoRA 按模型分类（2026-12-23 晚）
+
+- 需求：现有程序支持 Anima；选中 Anima 环境时，LoRA 弹窗绝不显示 SDXL / Illustrious 的 LoRA；原有项目、队列、LoRA 记忆和 SDXL 逻辑不动。
+- `auto_gen.py`：新增 `build_anima_graph()`，节点为 `UNETLoader + CLIPLoader(type=stable_diffusion) + VAELoader + LoraLoaderModelOnly + KSampler(er_sde/simple)`；`build_graph()` 按 `cfg["engine"]=="anima"` 分流；Anima 双人合并提示词可用，RS 节点路径在 `build_rs_multi_graph()` 明确拒绝；双人 `regional` 在 Anima 下退化为合并提示词。
+- `gui.py`：profile 增加 `engine`、`anima_unet/anima_clip/anima_vae`、`ui_width/ui_height/ui_steps/ui_cfg`；C 盘新增「Anima Base v1.0（C盘 · 8188）」环境，默认 1024×1024 / 30 步 / CFG 4，切环境恢复各自参数；Anima profile 的 `single_default_loras` 和 `project_loras` 独立。
+- LoRA 分类：读取 safetensors 头部（有缓存）自动识别 `anima` / `sdxl` / 其他；`available_loras()`、项目/默认/结果和 `start_run` 均按引擎过滤；`LoraDialog` 增加当前模型提示和 `blocked_names` 强制隐藏其他模型 LoRA；Anima 环境禁用了 RS 左右角色 LoRA 按钮并拦截；`image_meta.py` 的 PNG 解析能识别 `UNETLoader`，sidecar 对 Anima 固定记录 `er_sde/simple`。
+- 测试：`py_compile` 三文件通过；C/E 两套环境分类（C：2 SDXL + 1 Anima；E：26 SDXL + 1 Anima）正确；离屏验证 Anima 环境 1024×1024/30/CFG4、切回 WAI 1728×720/28/CFG6，弹窗强制传 Himitsu 时 Anima 仍只显示 Grok Girl；C 盘真实生成 `anima_integration_test_00001_.png`，sidecar 元数据确认 `anima-base-v1.0` + LoRA + 1024×1024/30/CFG4/er_sde/simple。
+- 限制：Anima 暂只支持单人项目、双人合并提示词；RS/左右角色 LoRA 尚未验证，会在启动前明确拦截；不支持任意工作流 JSON 导入。
+- 部署：备份源码/配置/旧 exe（`createpicture_备份_anima_20261223_191430`、`批量生图_old_anima_20261223_192338.exe`、配置备份多份）；PyInstaller 重打包，C 盘更新，旧版逻辑保留；新 exe SHA256 `2C4F7D69974DD19A78A7D2F28C211981DA4F5ED7AE0E1F08F548880643BAAC15`；`--smoke` 退出 0。
+
 ## 本次生成倒计时 + 看图器自动播放 + 图库随机排序（2026-12-22 晚）
 
 - 需求：① 生成进度区显示类似游戏下载的“已进行多久 / 还剩多久”，按**本次跑图**日志里的单张耗时平均值计算，不用累计/今日的全部平均；<60 分钟用分/秒，≥60 分钟用天/小时/分/秒；② 内置看图器加自动播放和播放间隔（秒），小键盘 7 朝左/上一张方向、9 朝右/下一张方向，播放中按一次 7 或 9 停止；③ 图库搜索加与“仅收藏”同款勾选的随机排序，勾选随机、取消恢复默认排序，筛选后也生效。

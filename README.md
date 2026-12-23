@@ -21,14 +21,16 @@
 
 更多预览图在 [`preview/`](preview/)，均为打码演示版；真实截图请使用 SFW 内容自行替换。
 
-## 当前功能总览（2026-12-22）
+## 当前功能总览（2026-12-23）
 
 一句话：**一个窗口里完成“项目/角色 → 批量生成 → 队列混跑 → 图库反查 → 超分分类”**。
 
 - **项目体系**：单人项目（多角色卡片，各自正/负提示词、张数、`跑/不跑`）；双人项目（一个项目内多组“双人人物”，每组独立场景/左右 prompt/张数/构图/跑不跑；项目级 LoRA 共享，RS 模式下左右角色可各挂一个角色 LoRA）。
+- **Anima Base v1.0 环境**：C 盘 8188 新增独立 Anima 环境，使用 `UNETLoader + CLIPLoader(Qwen 3 0.6B, stable_diffusion) + VAELoader(Qwen Image VAE)`，Anima LoRA 走 `LoraLoaderModelOnly`；默认 1024×1024 / 30 步 / CFG 4 / `er_sde+simple`。每个环境独立记住宽高/步数/CFG，切回 SDXL 环境恢复原值。Anima 双人只支持“合并提示词”，RS/左右角色 LoRA 会明确拦截。
+- **LoRA 按模型分类**：按 safetensors 头部识别 `Anima` / `SDXL/Illustrious` / 其他；Anima 环境只显示 Anima LoRA，SDXL 环境隐藏 Anima LoRA（C 盘当前只有 Grok Girl 属于 Anima）；弹窗标题和提示会标明当前模型引擎。
 - **队列**：勾选项目混跑、拖动排序、全队列进度；队列运行中仍可编辑其他项目；**点队列项目行，右侧出现编辑面板**（单人=角色，双人=人物组），直接改张数/跑不跑、全跑/全不跑，立即保存；**“结束后进行”**：当前生成还没结束时点一下，结束后自动开始已勾选的项目队列（再点取消；没在生成时点=直接开队列）。
 - **双人项目**：合并提示词默认（左右并排/上下叠放构图提示），**RS 区域采样**支持左右各自角色 LoRA（需在 ComfyUI 安装 RS MultiCharacter Sampler 节点），左右分区为实验项；上下叠放不保证；`＋人物/删除人物/切换人物`；输出和 sidecar 带组信息。
-- **LoRA**：按“环境+项目”记忆、多 LoRA 叠加、强度、备注、预览缩略图、拖动排序（顺序存本地 LoRA整理.json，并决定生成时 LoRA 链顺序）；手部/肢体修正 LoRA 可手动选（本地模型不入库）。
+- **LoRA**：按“环境+项目”记忆、多 LoRA 叠加、强度、备注、预览缩略图、拖动排序（顺序存本地 LoRA整理.json，并决定生成时 LoRA 链顺序）；按模型家族自动分类并在弹窗/生成时过滤（Anima 只显示 Anima LoRA，SDXL/Illustrious 只显示 SDXL LoRA）；手部/肢体修正 LoRA 可手动选（本地模型不入库）。
 - **防丢配置**：单实例锁、自动备份 `配置.json`（保留 60 份）、重启保留双人项目和角色/人物组启用状态、项目右键两步删除。
 - **图库 / 元数据**：每图 sidecar、SQLite 索引（增量/全量）、搜索/反查/优先超分版/内置看图器、**分辨率筛选按钮**、**收藏 / 仅收藏筛选**、**随机排序**、旧项目别名、孤立 JSON 清理。
 - **超分 / 分类**：waifu2x 批量超分 + 元数据继承；DWPose 疑似姿态分类；独立人体初筛工具。
@@ -43,7 +45,7 @@
 - 需要断点续跑、失败重试、按项目记住 LoRA、批量超分、出图后能反查 Prompt / Seed / LoRA；
 - 能接受本地部署和少量配置（需要自己准备 ComfyUI、模型和 LoRA）。
 
-**不适合：** 完全没装过 ComfyUI 的纯新手（仓库不提供一键安装/模型下载）；想直接支持 Anima 等 UNet/CLIP/VAE 分离加载工作流的用户（当前只支持 `CheckpointLoaderSimple` 风格的 SDXL 检查点，见“已知限制”）。
+**不适合：** 完全没装过 ComfyUI 的纯新手（仓库不提供一键安装/模型下载）；需要任意工作流 JSON 导入、Flux/其他分离式模型或多检查点流水线的用户（当前支持单检查点 SDXL 和 Anima Base v1.0 固定结构，见“已知限制”）。
 
 ## 功能
 
@@ -61,7 +63,7 @@
 - **断点续跑**：每完成一张记录进度，重开自动跳过已完成；`断点续跑` 可开关。
 - **角色级种子**：每个角色卡的 `种子` 输入框（双人项目在每组人物行）留空 = 每张随机；填 `0–2147483647` = 该角色/组的固定基准 seed，按本角色/组的张数依次 +1（第 1 张为该值，第 2 张 +1…）；实际 seed 写入图旁 sidecar。固定 seed 会加入该角色任务的断点续跑 key（`|seed=N`），换 seed 不会被旧完成记录跳过；顶部不再有全局种子。
 - **停止 / 彻底停止**：`停止` 中断当前任务并清空 ComfyUI 队列、保留断点；`彻底停止` 额外清除当前项目在当前环境的断点。两者都会让项目队列停下。
-- **模型环境切换**：一个下拉切换多套 ComfyUI / 检查点 / 服务器 / 启动脚本；支持自动拉起 ComfyUI（配置了 `start_bat` 时）。
+- **模型环境切换**：一个下拉切换多套 ComfyUI / 检查点 / 服务器 / 启动脚本；支持自动拉起 ComfyUI（配置了 `start_bat` 时）。每个 profile 可保存自己的宽高/步数/CFG；切到 Anima 自动恢复 1024×1024 / 30 / CFG 4，切回 SDXL 恢复原值。
 - **LoRA**：按「环境 + 项目」分别记住选择；支持多个叠加、强度、备注、预览缩略图；**拖动左侧 `≡` 可排序**（顺序存本地 `LoRA整理.json`，下次打开保留，勾选的 LoRA 按此顺序写入生成配置）；生成时自动串到 CheckpointLoader 后面。LoRA 目录按该 profile 的 `start_bat` / `comfy_output` 推导到对应 ComfyUI 的 `ComfyUI\models\loras`（C/E 两套便携版各自独立）。
 - **自定义出图目录**：新图从 ComfyUI 输出目录移动到你指定的目录；文件名规则为 `项目序号_角色名_序号.png`。
 - **统计**：累计张数 / 今日张数 / 平均耗时 / 约每小时张数。
@@ -102,7 +104,7 @@
 ### 1. 准备
 
 1. 下载 [ComfyUI Windows 便携版](https://github.com/comfyanonymous/ComfyUI/releases)（NVIDIA 版），解压到本目录的 `ComfyUI/`；
-2. 准备一个 SDXL 检查点，放到 `ComfyUI/ComfyUI/models/checkpoints/`（示例用 Animagine XL 4.0 或 WAI-illustrious v17；模型不随仓库提供）；
+2. 准备一个 SDXL 检查点，放到 `ComfyUI/ComfyUI/models/checkpoints/`（示例用 Animagine XL 4.0 或 WAI-illustrious v17；模型不随仓库提供）；如需 Anima，另放 `anima-base-v1.0.safetensors` 到 `models/diffusion_models/`、`qwen_3_06b_base.safetensors` 到 `models/text_encoders/`、`qwen_image_vae.safetensors` 到 `models/vae/`，Anima LoRA 放 `models/loras/`（三个 Anima 文件也会在配置里声明，见 `配置.example.json`；模型不随仓库提供）；
 3. 把 `配置.example.json` 复制为 `配置.json`，按本机路径改 `profiles` 里的 `comfy_output` / `output_dir` / `start_bat` / `checkpoint`；
 4. 在 ComfyUI 的便携 Python 里安装 GUI 依赖：`ComfyUI\python_embeded\python.exe -m pip install PySide6`；AI 分类另需 `rtmlib onnxruntime opencv-python-headless`；超分需要 `waifu2x/waifu2x-ncnn-vulkan.exe`（见[相关链接](#相关链接与致谢)）；双人 RS 区域采样需要在当前 ComfyUI 的 `custom_nodes` 安装 [RS MultiCharacter Sampler](https://github.com/raspie10032/ComfyUI_RS_MultiCharacter_Sampler) 并重启 ComfyUI（Python 3.11+；本机 E 盘 WAI 环境已验证，C 盘未装时启动前会提示）；
 5. 运行 `python gui.py`（或双击打包好的 exe / `双击-批量生图.bat` 使用命令行版）。
@@ -159,7 +161,7 @@ createpicture/
 
 - **只支持 Windows + NVIDIA**；显存建议 8GB+。4GB 卡可尝试 `--lowvram` 和更低分辨率，但速度/稳定性不保证。
 - **需要先装好 ComfyUI 和模型**；仓库不包含模型、ComfyUI 本体、LoRA 和工作流所需的第三方节点。
-- **模型结构限制**：生成图由 `CheckpointLoaderSimple` + `LoraLoader` + `KSampler` 构建，只支持单检查点 SDXL 风格；**Anima 等 UNet/CLIP/VAE 分离加载的工作流尚未支持**。需要 Anima 的话要加“通用工作流 JSON 导入”或单独适配。
+- **模型结构限制**：SDXL 图由 `CheckpointLoaderSimple` + `LoraLoader` + `KSampler` 构建；Anima 图由 `UNETLoader + CLIPLoader + VAELoader + LoraLoaderModelOnly` 构建，目前只验证了 Anima Base v1.0 的标准三件套（`anima-base-v1.0.safetensors`、`qwen_3_06b_base.safetensors`、`qwen_image_vae.safetensors`）。不支持任意工作流 JSON 导入、Flux 等其他架构；Anima 双人 RS/分区未支持。
 - **双人项目限制（Phase 2）**：默认“合并提示词”本质仍是单条全局 prompt；RS 区域采样使用 `RSMultiCharacterSampler`，每侧**一个**角色 LoRA，仍需加载独立 LoRA 注意显存/速度（两个不同 LoRA 会分别计算），且身份互串/多手多脚仍不能根治；RS 要求宽、高均为 16 的倍数，程序会自动就近取整（如 1720×720 → 1728×720）并在日志提示，sidecar 记录实际尺寸。`左右分区（原生实验）` 用 `ConditioningSetAreaPercentage`，SFW 实测容易裁成特写，默认不推荐。不支持三人以上、强互动/复杂姿势、通用工作流导入；上下叠放构图仅提示或 RS 区域，不保证不重叠/不错位。C 盘 ComfyUI 如未安装 RS 节点，使用 RS 模式会被程序拦截并提示。
 - **没有一键安装器**；首次配置需要手动改 `配置.json`。
 - **不包含 iCloud 自动上传**（旧版功能已移除，图片请手动上传）。
@@ -174,6 +176,7 @@ createpicture/
 - [rtmlib](https://github.com/Tau-J/rtmlib)（DWPose / RTMPose，AI 分类与人体初筛）
 - [PySide6](https://pypi.org/project/PySide6/)（Qt for Python）
 - [Animagine XL 4.0](https://huggingface.co/cagliostrolab/animagine-xl-4.0)（示例检查点；模型许可以模型页为准）
+- [Anima Base v1.0](https://huggingface.co/circlestone-labs/Anima)（Anima 环境；模型许可以模型页为准）
 - [GitHub 仓库](https://github.com/chang-nagato-meng/createpicture) · [Issues](https://github.com/chang-nagato-meng/createpicture/issues) · [预览图](preview/) · [项目文档](项目文档.md) · [使用说明](使用说明.txt)
 
 ## 隐私与内容

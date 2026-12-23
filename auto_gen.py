@@ -93,6 +93,8 @@ def post_json(url, payload):
 
 
 def build_graph(cfg, prompt, negative, seed, prefix):
+    if str(cfg.get("engine") or "sdxl").strip().lower() == "anima":
+        return build_anima_graph(cfg, prompt, negative, seed, prefix)
     graph = {
         "1": {"class_type": "CheckpointLoaderSimple",
               "inputs": {"ckpt_name": cfg["checkpoint"]}},
@@ -144,6 +146,60 @@ def build_graph(cfg, prompt, negative, seed, prefix):
     return graph
 
 
+def build_anima_graph(cfg, prompt, negative, seed, prefix):
+    """Anima Base v1.0 graph (SDXL-incompatible; uses UNET + Qwen CLIP + Qwen VAE)."""
+    unet = str(cfg.get("anima_unet") or "anima-base-v1.0.safetensors").strip() or "anima-base-v1.0.safetensors"
+    clip = str(cfg.get("anima_clip") or "qwen_3_06b_base.safetensors").strip() or "qwen_3_06b_base.safetensors"
+    vae = str(cfg.get("anima_vae") or "qwen_image_vae.safetensors").strip() or "qwen_image_vae.safetensors"
+    graph = {
+        "1": {"class_type": "UNETLoader",
+              "inputs": {"unet_name": unet, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader",
+              "inputs": {"clip_name": clip, "type": "stable_diffusion", "device": "default"}},
+        "3": {"class_type": "VAELoader",
+              "inputs": {"vae_name": vae}},
+        "4": {"class_type": "CLIPTextEncode",
+              "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "CLIPTextEncode",
+              "inputs": {"text": negative, "clip": ["2", 0]}},
+        "6": {"class_type": "EmptyLatentImage",
+              "inputs": {"width": cfg["width"], "height": cfg["height"], "batch_size": 1}},
+        "7": {"class_type": "KSampler",
+              "inputs": {"model": ["1", 0], "positive": ["4", 0], "negative": ["5", 0],
+                         "latent_image": ["6", 0], "seed": seed, "steps": cfg["steps"],
+                         "cfg": cfg["cfg"], "sampler_name": "er_sde",
+                         "scheduler": "simple", "denoise": 1.0}},
+        "8": {"class_type": "VAEDecode",
+              "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+        "9": {"class_type": "SaveImage",
+              "inputs": {"images": ["8", 0], "filename_prefix": prefix}},
+    }
+    # Anima LoRA is model-only in ComfyUI. Chain before KSampler; CLIP stays
+    # connected to CLIPLoader directly because these LoRAs carry UNet weights.
+    model_ref = ["1", 0]
+    for i, l in enumerate(cfg.get("loras") or []):
+        name = str(l.get("name") or "").strip()
+        if not name:
+            continue
+        try:
+            strength = float(l.get("strength", 0.8))
+        except (TypeError, ValueError):
+            strength = 0.8
+        nid = str(10 + i)
+        graph[nid] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": [model_ref[0], model_ref[1]],
+                "lora_name": name,
+                "strength_model": strength,
+            },
+        }
+        model_ref = [nid, 0]
+    if len(graph) > 9:
+        graph["7"]["inputs"]["model"] = [model_ref[0], model_ref[1]]
+    return graph
+
+
 def rs_dimensions(width, height):
     """RS MultiCharacter Sampler requires dimensions divisible by 16 (64–4096)."""
     def one(v):
@@ -163,6 +219,8 @@ def build_rs_multi_graph(cfg, multi, seed, prefix):
     optional per-side LoRAs go into RSMultiCharacterPrompts.  Boxes are derived
     from the existing left/top fraction (split) and compose (side/stack).
     """
+    if str(cfg.get("engine") or "sdxl").strip().lower() == "anima":
+        raise RuntimeError("Anima 模式暂不支持 RS 双人取样；请使用合并提示词或切回 SDXL 环境。")
     m = multi or {}
     left = m.get("left") or {}
     right = m.get("right") or {}
@@ -289,10 +347,15 @@ def build_multi_graph(cfg, multi, seed, prefix):
     per-side character LoRA and box regions (E ComfyUI custom node).
     mode=regional: experimental native area conditioning (ConditioningSetAreaPercentage);
     kept for testing, not recommended as the default (can crop into close-ups).
+    Anima environment currently supports merged/regional as a merged prompt; RS is
+    intentionally not accepted until its sampler is verified against Anima.
     """
     m = multi or {}
     mode = str(m.get("mode") or "merged").strip().lower()
+    engine = str(cfg.get("engine") or "sdxl").strip().lower()
     if mode == "rs":
+        if engine == "anima":
+            raise RuntimeError("Anima 模式暂不支持 RS 双人取样；请使用合并提示词或切回 SDXL 环境。")
         return build_rs_multi_graph(cfg, m, seed, prefix)
     left = m.get("left") or {}
     right = m.get("right") or {}
@@ -302,6 +365,17 @@ def build_multi_graph(cfg, multi, seed, prefix):
     negative = str(m.get("negative") or cfg.get("negative") or "").strip()
     merged_prompt = ", ".join(p for p in (scene, lprompt, rprompt) if p)
     compose = str(m.get("compose") or "auto").strip().lower()
+    # Anima has no verified per-side/RS sampler path: merged (and regional
+    # requests) go through its standard graph with prompt-level composition.
+    if engine == "anima":
+        hint = ""
+        if compose == "side":
+            hint = "side-by-side"
+        elif compose == "stack":
+            hint = "one on top of the other, stacked, top and bottom"
+        if hint:
+            merged_prompt = (merged_prompt + ", " + hint) if merged_prompt else hint
+        return build_graph(cfg, merged_prompt, negative, seed, prefix)
     if mode != "regional":
         # Composition hint for merged mode (never a hard region; just prompt guidance).
         hint = ""
