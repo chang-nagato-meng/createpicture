@@ -842,6 +842,26 @@ def load_base_config():
         names = [p["name"] for p in projects]
         cfg["project"] = names.index("wuzang") if "wuzang" in names else 0
     cfg["project"] = max(0, min(int(cfg.get("project") or 0), len(projects) - 1))
+    cfg.setdefault("preset_resolution", "无")
+    # Project-level run presets: each project keeps its own model/env, preset resolution,
+    # custom width/height, steps and CFG. Old configs inherit current globals once; after
+    # that they are edited and saved per project.
+    for pr in projects:
+        try:
+            pr["profile"] = max(0, min(int(pr.get("profile", cfg.get("profile", 0))), len(profs) - 1))
+        except (TypeError, ValueError):
+            pr["profile"] = int(cfg.get("profile", 0))
+        preset = str(pr.get("preset_resolution") or cfg.get("preset_resolution") or "无").strip()
+        pr["preset_resolution"] = preset or "无"
+        for key, lo, hi in (("width", 64, 8192), ("height", 64, 8192), ("steps", 1, 150)):
+            try:
+                pr[key] = max(lo, min(hi, int(pr.get(key, cfg.get(key)))))
+            except (TypeError, ValueError):
+                pr[key] = max(lo, min(hi, int(cfg.get(key) or lo)))
+        try:
+            pr["cfg"] = max(0.5, min(20.0, float(pr.get("cfg", cfg.get("cfg")))))
+        except (TypeError, ValueError):
+            pr["cfg"] = float(cfg.get("cfg") or 1.0)
     cfg["projects"] = projects
     # 旧字段镜像（给命令行脚本兜底）：当前项目按旧格式写一份
     cur_proj = projects[cfg["project"]]
@@ -2286,7 +2306,7 @@ class ProjectQueuePanel(QWidget):
         self.lbl_queue_status.setStyleSheet("color: #666;")
         head.addWidget(self.lbl_queue_status, 1)
         lay.addLayout(head)
-        hint = QLabel("勾选=项目参与队列；按住条目上下拖动排序；点项目行可在右侧改“张数/跑不跑”（单人=角色，双人=人物组）。“结束后进行”=当前生成结束后自动开队列。日志在主窗口。")
+        hint = QLabel("勾选=项目参与队列；按住条目上下拖动排序；点项目行可在右侧改“张数/跑不跑”（单人=角色，双人=人物组）。模型/预设分辨率/宽高/步数/CFG 按项目保存，切项目和队列都自动用该项目自己的设置。“结束后进行”=当前生成结束后自动开队列。日志在主窗口。")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
@@ -2362,6 +2382,10 @@ class MainWindow(QMainWindow):
         self.post_win = None
         self.stop_event = threading.Event()
         self._loading = False
+        # Guard project presets while the window is being built: some child widgets
+        # save early; those saves must not overwrite the project's own saved preset
+        # with the global config values.
+        self._project_settings_loading = True
         self.queue_running = False
         self._queue_after_current = False
         self._queue_indices = []
@@ -2472,6 +2496,12 @@ class MainWindow(QMainWindow):
         self.sp_cfg = QDoubleSpinBox(); self.sp_cfg.setRange(0.5, 20.0); self.sp_cfg.setSingleStep(0.5)
         self.sp_cfg.setValue(float(self.cfg["cfg"])); self.sp_cfg.setFixedWidth(70)
         top.addWidget(self.sp_cfg)
+        self.sp_w.setToolTip("当前项目的自定义宽（预设分辨率为“无”时生效；按项目保存）")
+        self.sp_h.setToolTip("当前项目的自定义高（预设分辨率为“无”时生效；按项目保存）")
+        self.sp_steps.setToolTip("当前项目的步数（按项目保存；切项目自动切换）")
+        self.sp_cfg.setToolTip("当前项目的 CFG（按项目保存；切项目自动切换）")
+        for _spin in (self.sp_w, self.sp_h, self.sp_steps, self.sp_cfg):
+            _spin.valueChanged.connect(self.on_project_run_setting_changed)
         top.addStretch(1)
         self.btn_post = QPushButton("超分")
         self.btn_post.setCheckable(True)
@@ -2498,6 +2528,7 @@ class MainWindow(QMainWindow):
         for p in self.cfg["profiles"]:
             self.model_combo.addItem(p["name"])
         self.model_combo.setCurrentIndex(int(self.cfg["profile"]))
+        self.model_combo.setToolTip("当前项目的模型/环境（按项目保存；切项目自动切换；队列按各项目自己的环境跑）")
         self.model_combo.currentIndexChanged.connect(self.on_model_changed)
         top2.addWidget(self.model_combo)
         top2.addSpacing(16)
@@ -2510,7 +2541,7 @@ class MainWindow(QMainWindow):
         self.combo_preset_res.setCurrentIndex(pidx if pidx >= 0 else 0)
         self.combo_preset_res.setToolTip(
             "选中预设分辨率后，实际生成优先使用它；选“无”则使用上方的宽/高。\n"
-            "上方宽高仍可编辑，但当前仅作为“无”时的备用值。")
+            "按项目保存，不全局共用；上方宽高仅作为“无”时的备用值。")
         self.combo_preset_res.currentTextChanged.connect(self.on_preset_resolution_changed)
         top2.addWidget(self.combo_preset_res)
         top2.addStretch(1)
@@ -2660,6 +2691,11 @@ class MainWindow(QMainWindow):
         self.queue_list.itemClicked.connect(self._on_queue_item_clicked)
         self.queue_list.projectDeleteRequested.connect(self._on_queue_delete_project)
         self.refresh_queue_list()
+        try:
+            self._apply_project_run_settings(self.pidx)
+        except Exception:
+            pass
+        self._project_settings_loading = False
 
     # ---------------- LoRA 选择 ----------------
     def _current_project_name(self):
@@ -2982,6 +3018,8 @@ class MainWindow(QMainWindow):
 
     def on_preset_resolution_changed(self, text):
         self.cfg["preset_resolution"] = str(text or "无").strip()
+        if not getattr(self, "_project_settings_loading", False):
+            self._save_current_project_run_settings()
         self.save_config()
 
     def _current_profile_engine(self):
@@ -3024,11 +3062,24 @@ class MainWindow(QMainWindow):
             return
         old_idx = int(self.cfg.get("profile", 0))
         old_prof = self.cfg["profiles"][old_idx]
+        self._save_current_project_run_settings()
         self._save_current_profile_ui(old_prof)
         self._store_project_lora(old_idx, self._current_project_name())
         self.cfg["profile"] = idx
+        if 0 <= self.pidx < len(self.projects):
+            self.projects[self.pidx]["profile"] = idx
         new_prof = self.cfg["profiles"][idx]
-        self._apply_profile_ui_widgets(new_prof)
+        # Keep this project's preset resolution across a manual model switch;
+        # width/height/steps/CFG start from the new environment's UI defaults.
+        preset = "无"
+        if 0 <= self.pidx < len(self.projects):
+            preset = str(self.projects[self.pidx].get("preset_resolution") or "无").strip() or "无"
+        self._project_settings_loading = True
+        try:
+            self._apply_profile_ui_widgets(new_prof)
+            self._set_preset_resolution_widget(preset)
+        finally:
+            self._project_settings_loading = False
         self._load_project_lora(idx, self._current_project_name())
         self.update_output_display()
         self.update_lora_label()
@@ -3037,6 +3088,7 @@ class MainWindow(QMainWindow):
             self._update_multi_side_lora_buttons()
         except Exception:
             pass
+        self._save_current_project_run_settings()
         self.save_config()
         self.refresh_queue_list()
 
@@ -3670,10 +3722,11 @@ class MainWindow(QMainWindow):
             return
         self._store_current_project_lora()
         self.save_ui()
+        self._save_current_project_run_settings()
         self.pidx = idx
         self.cfg["project"] = idx
         self.chars = self.projects[idx].get("characters", [])
-        self._load_project_lora(int(self.model_combo.currentIndex()))
+        self._apply_project_run_settings(idx)
         self.load_char()
         self.update_lora_label()
         self.save_config()
@@ -3714,6 +3767,73 @@ class MainWindow(QMainWindow):
         # 插到 stretch 之前
         self.cards_layout.insertWidget(self.cards_layout.count() - 1, card)
         self.cards.append(card)
+
+    def _set_preset_resolution_widget(self, preset):
+        preset = str(preset or "无").strip() or "无"
+        self.combo_preset_res.blockSignals(True)
+        idx = self.combo_preset_res.findText(preset)
+        self.combo_preset_res.setCurrentIndex(idx if idx >= 0 else 0)
+        self.combo_preset_res.blockSignals(False)
+        self.cfg["preset_resolution"] = preset
+
+    def _save_current_project_run_settings(self):
+        """Persist model/env, resolution and sampler settings onto the current project."""
+        if getattr(self, "_project_settings_loading", False):
+            return
+        if not (0 <= self.pidx < len(self.projects)):
+            return
+        pr = self.projects[self.pidx]
+        try:
+            pr["profile"] = max(0, min(int(self.model_combo.currentIndex()), len(self.cfg["profiles"]) - 1))
+            pr["preset_resolution"] = str(self.combo_preset_res.currentText() or "无").strip() or "无"
+            pr["width"] = int(self.sp_w.value())
+            pr["height"] = int(self.sp_h.value())
+            pr["steps"] = int(self.sp_steps.value())
+            pr["cfg"] = float(self.sp_cfg.value())
+        except Exception:
+            pass
+
+    def _apply_project_run_settings(self, idx):
+        """Switch the top controls to a project's own model/env + resolution preset."""
+        if not (0 <= idx < len(self.projects)):
+            return False
+        pr = self.projects[idx]
+        self._project_settings_loading = True
+        try:
+            try:
+                pidx = max(0, min(int(pr.get("profile", self.cfg.get("profile", 0))),
+                                  len(self.cfg["profiles"]) - 1))
+            except (TypeError, ValueError):
+                pidx = 0
+            self.model_combo.blockSignals(True)
+            self.model_combo.setCurrentIndex(pidx)
+            self.model_combo.blockSignals(False)
+            self.cfg["profile"] = pidx
+            preset = str(pr.get("preset_resolution") or self.cfg.get("preset_resolution") or "无").strip() or "无"
+            self._set_preset_resolution_widget(preset)
+            for key, widget in (("width", self.sp_w), ("height", self.sp_h), ("steps", self.sp_steps), ("cfg", self.sp_cfg)):
+                try:
+                    widget.setValue(pr.get(key, self.cfg.get(key)))
+                    self.cfg[key] = widget.value()
+                except (TypeError, ValueError):
+                    pass
+            self._load_project_lora(pidx, self._current_project_name())
+            self.update_output_display()
+            self.update_lora_label()
+            try:
+                self._update_multi_mode_ui()
+                self._update_multi_side_lora_buttons()
+            except Exception:
+                pass
+        finally:
+            self._project_settings_loading = False
+        return True
+
+    def on_project_run_setting_changed(self, *args):
+        if getattr(self, "_loading", False) or getattr(self, "_project_settings_loading", False):
+            return
+        self._save_current_project_run_settings()
+        self.save_config()
 
     def save_ui(self):
         if 0 <= self.pidx < len(self.projects) and _is_multi_project(self.projects[self.pidx]):
@@ -3840,6 +3960,7 @@ class MainWindow(QMainWindow):
         self.pidx = len(self.projects) - 1
         self.cfg["project"] = self.pidx
         self.chars = self.projects[self.pidx]["characters"]
+        self._save_current_project_run_settings()
         self._load_project_lora(int(self.model_combo.currentIndex()))
         self.refresh_combo()
         self.load_char()
@@ -3867,6 +3988,7 @@ class MainWindow(QMainWindow):
         self.projects.append(proj)
         self._seed_default_project_loras(name)
         self.pidx = len(self.projects) - 1
+        self._save_current_project_run_settings()
         self.cfg["project"] = self.pidx
         self.chars = []
         self._load_project_lora(int(self.model_combo.currentIndex()))
@@ -3937,7 +4059,7 @@ class MainWindow(QMainWindow):
         self.pidx = max(0, min(self.pidx, len(self.projects) - 1))
         self.cfg["project"] = self.pidx
         self.chars = self.projects[self.pidx].get("characters", [])
-        self._load_project_lora(int(self.model_combo.currentIndex()))
+        self._apply_project_run_settings(self.pidx)
         self.refresh_combo()
         self.load_char()
         self.update_lora_label()
@@ -4078,13 +4200,14 @@ class MainWindow(QMainWindow):
             return False
         self._store_current_project_lora()
         self.save_ui()
+        self._save_current_project_run_settings()
         self.pidx = project_index
         self.cfg["project"] = project_index
         self.combo.blockSignals(True)
         self.combo.setCurrentIndex(project_index)
         self.combo.blockSignals(False)
         self.chars = self.projects[project_index].get("characters", [])
-        self._load_project_lora(int(self.model_combo.currentIndex()))
+        self._apply_project_run_settings(project_index)
         self.load_char()
         self.update_lora_label()
         self.save_config()
@@ -4445,7 +4568,7 @@ class MainWindow(QMainWindow):
                 self.btn_queue_after.setToolTip(
                     "当前生成结束后，自动开始跑已勾选的项目队列。\n"
                     "正在生成时点击 = 安排（再点一次取消）；当前没在生成时点击 = 立即开始队列；\n"
-                    "按队列当前的勾选和顺序执行。")
+                    "按队列当前的勾选和顺序执行；切到每个项目时会自动用该项目自己的模型/预设分辨率/宽高/步数/CFG。")
         except Exception:
             pass
 
@@ -4497,6 +4620,9 @@ class MainWindow(QMainWindow):
             return
         valid, skipped = plan
         self._cancel_queue_after("")
+        self._store_current_project_lora()
+        self.save_ui()
+        self._save_current_project_run_settings()
         self._queue_indices = valid
         self._queue_pos = 0
         self._queue_base_done = 0
@@ -4535,13 +4661,14 @@ class MainWindow(QMainWindow):
         try:
             self._store_current_project_lora()
             self.save_ui()
+            self._save_current_project_run_settings()
             self.pidx = idx
             self.cfg["project"] = idx
             self.combo.blockSignals(True)
             self.combo.setCurrentIndex(idx)
             self.combo.blockSignals(False)
             self.chars = self.projects[idx]["characters"]
-            self._load_project_lora(int(self.model_combo.currentIndex()))
+            self._apply_project_run_settings(idx)
             self.load_char()
             self.update_lora_label()
             self.save_config()
@@ -4565,6 +4692,14 @@ class MainWindow(QMainWindow):
                 self._queue_base_done, qtotal, self._queue_pos, len(self._queue_indices)))
         self.append_log("—— 队列 %d/%d：项目 [%02d] %s ——" % (
             self._queue_pos, len(self._queue_indices), idx + 1, pname))
+        try:
+            prof = self.cfg["profiles"][int(self.model_combo.currentIndex())]
+            self.append_log("项目预设：模型=%s / 预设分辨率=%s / 宽高=%d×%d / 步数=%d / CFG=%.2f" % (
+                prof.get("name") or "?", self.cfg.get("preset_resolution") or "无",
+                int(self.sp_w.value()), int(self.sp_h.value()),
+                int(self.sp_steps.value()), float(self.sp_cfg.value())))
+        except Exception:
+            pass
         if not self.start_run():
             self._finish_queue(False)
 
@@ -4645,10 +4780,19 @@ class MainWindow(QMainWindow):
                          "count": c["count"], "enabled": _char_enabled(c)}
                         for c in cur["characters"]],
         }]
+        if 0 <= self.pidx < len(self.projects) and not getattr(self, "_project_settings_loading", False):
+            pr = self.projects[self.pidx]
+            pr["profile"] = int(cfg["profile"])
+            pr["preset_resolution"] = str(cfg.get("preset_resolution") or "无").strip() or "无"
+            pr["width"] = int(cfg["width"])
+            pr["height"] = int(cfg["height"])
+            pr["steps"] = int(cfg["steps"])
+            pr["cfg"] = float(cfg["cfg"])
         return cfg
 
     def start_run(self):
         self._store_current_project_lora()
+        self._save_current_project_run_settings()
         cfg = self.collect_config()
         prof = pick_profile(cfg)
         cfg["server"] = prof.get("server", cfg["server"])
