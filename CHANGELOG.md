@@ -9,6 +9,7 @@
 - 备份：`06_备份与归档\步进ETA与预设分辨率前备份_20261223_211242`。
 - 部署：新 exe SHA256 `8d991a3b84d0bf06244a11e59721a67f4d2c4637b40e4e740739c0a8f521cb3c`；`--smoke` 退出 0；验证时 `preset_resolution=无`，用户随后实际切到 `3440×1440`。
 - 文档同步（2026-12-23 21:30）：`使用说明.txt`、`README.md`、`项目文档.md`、`createpicture_功能大全介绍.md/.docx`、`createpicture_功能大全与使用方法.md`、`createpicture_融合交接日志.md` 已补 Krea2 双模型、LoRA 三族隔离、显存卸载、每步 ETA、预设分辨率，并修正旧“不支持 Anima/Krea2”说法；移交目录为 `05_备份与归档\交接资料`。当前用户配置已为 Krea2 官方 + 预设 3440×1440 + 显存卸载勾选。
+- 预览图更新（2026-12-23 晚）：`preview/01-main-masked.png`、`02-library-masked.png`、`03-upscale-masked.png` 换成新版界面（Krea2、显存卸载、每步 ETA、预设分辨率）；不再整图打码，只模糊队列敏感项目名和本机路径，SFW 提示词与界面保留；`preview/README.md`、README 同步。
 
 ## 显存卸载复选框 + Krea2 LoRA 完整接入（2026-12-23 晚）
 
