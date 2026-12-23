@@ -3,11 +3,11 @@
 一套本地的 **ComfyUI 二次元出图工作台**（Windows / NVIDIA，推荐 8GB+ 显存）：
 在 ComfyUI 便携版外面封了一层 PySide6 图形界面，把“项目 → 角色 → 批量抽卡 → 断点续跑 → 队列 → 超分 → 图库 / 反查 → 看图”串成一套顺手的本地工作流。
 
-> 个人自用 / 折腾向项目，不是商业产品。仓库**不含模型、图片、ComfyUI 本体或 NSFW 内容**；预览图使用 SFW 示例，只遮挡队列里的敏感项目名与本机路径，示例配置使用 SFW 提示词。
+> 个人自用 / 折腾向项目，不是商业产品。仓库**不含模型、ComfyUI 本体或 NSFW 内容**；预览图/示例成图使用 SFW 示例，UI 截图只遮挡队列里的敏感项目名与本机路径，示例配置使用 SFW 提示词。
 >
 > 工具本身不限制生成内容，请自行遵守所在地法律、模型许可和发布平台规则；请勿用其生成或传播违法、侵权或涉及未成年人的内容。
 
-**快速链接：** [预览图](#预览) · [项目文档](项目文档.md) · [使用说明](使用说明.txt) · [更新记录](CHANGELOG.md) · [问题反馈](https://github.com/chang-nagato-meng/createpicture/issues) · [GitHub 仓库](https://github.com/chang-nagato-meng/createpicture)
+**快速链接：** [预览图](#预览) · [示例成图](#示例成图) · [三件套示例](Krea2三件套_Grok宫殿示例.md) · [项目文档](项目文档.md) · [使用说明](使用说明.txt) · [更新记录](CHANGELOG.md) · [问题反馈](https://github.com/chang-nagato-meng/createpicture/issues) · [GitHub 仓库](https://github.com/chang-nagato-meng/createpicture)
 
 ![主界面：生成 / 队列 / Krea2 / 每步 ETA（敏感队列项目名已遮挡）](preview/01-main-masked.png)
 
@@ -21,7 +21,15 @@
 
 更多说明在 [`preview/README.md`](preview/README.md)；预览仅展示 SFW 示例，队列敏感项目名与本机路径已遮挡。
 
-## 当前功能总览（2026-12-23 晚）
+## 示例成图
+
+Krea 2 官方 13G + **极光旧梦 1.3（0.90）+ 写实增强 3.1（0.90）+ Z3Z4（0.40）**；角色 Grok；`3440×1440`（21:9）/ 8 步 / CFG 1.0 / seed `1286639885`。完整提示词、来源和复现步骤见 [Krea2 三件套 · Grok 宫殿示例](Krea2三件套_Grok宫殿示例.md)。
+
+![Grok 宫殿示例：Krea2 三件套](preview/04-grok-palace.jpg)
+
+<p align="center"><sub>示例成图（SFW）：三件套 + Krea2 官方 13G；LoRA 权重不随仓库分发，来源见示例文档。</sub></p>
+
+## 当前功能总览（2026-12-24 凌晨）
 
 一句话：**一个窗口里完成“项目/角色 → 批量生成 → 队列混跑 → 图库反查 → 超分分类”**。
 
@@ -192,8 +200,8 @@ createpicture/
 
 ## 隐私与内容
 
-- 仓库不包含任何人的 `配置.json`、生成图片、图库、统计、`项目别名.json`、LoRA 备注/预览或测试截图原图；预览图中的 SFW 提示词为演示内容。
-- `preview/` 里的截图只对队列中的敏感项目名和本机路径做模糊遮挡，不包含 NSFW 内容；不要用未确认 SFW 的截图替换。
+- 除 `preview/` 里的 SFW 示例成图外，仓库不包含任何人的 `配置.json`、生成图片、图库、统计、`项目别名.json`、LoRA 备注/预览或测试截图原图；预览图中的 SFW 提示词为演示内容。
+- `preview/` 里的 UI 截图只对队列中的敏感项目名和本机路径做模糊遮挡；`04-grok-palace.jpg` 是 SFW 示例成图（不遮挡）；不包含 NSFW 内容；不要用未确认 SFW 的图片替换。
 - 如果你基于本项目生成和分享内容，请自行确认模型许可、平台规则和年龄限制；不要生成或传播违法、侵权或涉及未成年人的内容。
 
 ## License
