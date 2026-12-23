@@ -63,6 +63,7 @@
   "profile": 0,
   "custom_output_dir": "",
   "library_extra_dirs": [],
+  "lora_default_weights": {},
   "project": 0,
   "projects": [
     {

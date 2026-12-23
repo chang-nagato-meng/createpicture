@@ -1,5 +1,15 @@
 # 更新记录
 
+## Krea2 三件套 LoRA 安装 + 默认强度（2026-12-23 深夜）
+
+- 按 Easy Image 实测三件套安装到 Krea2 LoRA 目录（均校验 SHA256、safetensors 头、识别为 Krea2）：
+  - **极光旧梦 v1.3**（AURORAL-Nostalgia）：`krea2_auroraNostalgia-AURORAL-1.3.safetensors`，871.8MiB，SHA256 `DC87705D...`，来源 [AURORAL793/AURORAL-Nostalgia-v1.3](https://github.com/AURORAL793/AURORAL-Nostalgia-v1.3)；官方建议 1.0，按 Easy Image 实测默认 **0.90**。
+  - **写实增强**（Realism Engine v3.1，Krea2 LoKr）：`realism_engine_krea2_v3.1.safetensors`，1490MiB，SHA256 `A6712629...`，来源 [RunningHubAI/rh-3.0-lora](https://huggingface.co/RunningHubAI/rh-3.0-lora)；默认 **0.90**。
+  - **Z3Z4风格**（Krea2 版 z3zz4-k2-4 st5000）：`z3zz4-k2-4_c1-st5000.safetensors`，447.6MiB，SHA256 `5BD9A77E...`，来源 [storyaura/z3zz4-k2-4](https://www.modelscope.cn/models/storyaura/z3zz4-k2-4)；默认 **0.40**。
+- 新增 `lora_default_weights`：选中这三个 LoRA 时自动填入 `0.90 / 0.90 / 0.40`，不再统一 0.8；已有项目/角色保存的强度不受影响。`配置.example.json`、README、使用说明已补说明。
+- `LoRA备注.json` 增加中文名、来源、Easy Image 组合与默认强度；当前配置是 WAI（E盘 8189）/ profile 1、显存卸载未勾；切回 Krea2 使用三件套时记得勾显存卸载（8GB 卡三件套总权重约 2.8GB）。
+- 新 exe SHA256 `ed71b341559ea98b20d7f81e78b51335ff5359734f38888eba7d5c10be862518`；`--smoke` 退出 0；已重启。备份：`06_备份与归档\LoRA安装前备份_20261223_235734`（旧配置/备注/exe）。
+
 ## 图库额外扫描目录 + 收藏路径迁移（2026-12-23 深夜）
 
 - 问题：桌面整理后旧图/收藏仍在 `02_图片` 与旧 junction `dwadadwadadawd`，但图库只扫配置输出目录，导致 `仅收藏` 0 张、时间断层、2013 张索引少于历史记录。

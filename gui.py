@@ -1222,12 +1222,19 @@ class LoraDragHandle(QLabel):
 
 class LoraDialog(QDialog):
     def __init__(self, parent, names, selected, lora_dir="", notes=None, single=False,
-                 allow_defaults=False, defaults=None, model_label="", blocked_names=None):
+                 allow_defaults=False, defaults=None, model_label="", blocked_names=None,
+                 default_weights=None):
         super().__init__(parent)
         self.single = bool(single)
         self.allow_defaults = bool(allow_defaults) and not self.single
         self.model_label = str(model_label or "").strip()
         self.blocked_names = {str(x) for x in (blocked_names or [])}
+        self.default_weights = {}
+        for k, v in (default_weights or {}).items():
+            try:
+                self.default_weights[str(k)] = max(0.0, min(2.0, float(v)))
+            except (TypeError, ValueError):
+                pass
         suffix = ("（%s）" % self.model_label) if self.model_label else ""
         if self.single:
             self.setWindowTitle("选择角色 LoRA（单选）" + suffix)
@@ -1356,7 +1363,7 @@ class LoraDialog(QDialog):
             sp.setRange(0.0, 2.0)
             sp.setSingleStep(0.05)
             sp.setDecimals(2)
-            sp.setValue(dflt.get(n, sel.get(n, 0.8)))
+            sp.setValue(dflt.get(n, sel.get(n, self.default_weights.get(n, 0.8))))
             sp.setFixedWidth(70)
             line1.addWidget(sp)
             btn_prev = QPushButton("上传预览")
@@ -2751,6 +2758,7 @@ class MainWindow(QMainWindow):
                 return
             dlg = LoraDialog(self, names, selected, lora_dir, notes=load_lora_notes(),
                              model_label=model_label,
+                             default_weights=self.cfg.get("lora_default_weights") or {},
                              blocked_names=set(scan_loras(prof)) - set(names))
             if dlg.exec() == QDialog.Accepted:
                 prof["loras"] = dlg.result_loras()
@@ -2773,6 +2781,7 @@ class MainWindow(QMainWindow):
             return
         dlg = LoraDialog(self, names, normal, lora_dir, notes=load_lora_notes(),
                          allow_defaults=True, defaults=defaults, model_label=model_label,
+                         default_weights=self.cfg.get("lora_default_weights") or {},
                          blocked_names=set(scan_loras(prof)) - set(names))
         if dlg.exec() == QDialog.Accepted:
             active = dlg.result_active_loras()
@@ -3445,6 +3454,7 @@ class MainWindow(QMainWindow):
             return
         dlg = LoraDialog(self, names, selected, lora_dir, notes=load_lora_notes(), single=True,
                          model_label=engine_display_name(profile_engine(prof)),
+                         default_weights=self.cfg.get("lora_default_weights") or {},
                          blocked_names=set(scan_loras(prof)) - set(names))
         if dlg.exec() != QDialog.Accepted:
             return
