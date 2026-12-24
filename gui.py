@@ -25,7 +25,7 @@ from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QMimeData, QLockFi
 from PySide6.QtGui import QFont, QPixmap, QDesktopServices, QDrag, QIntValidator
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QDoubleSpinBox, QFrame, QHBoxLayout, QFileDialog, QInputDialog, QLabel, QLineEdit,
+    QDoubleSpinBox, QFrame, QGroupBox, QHBoxLayout, QFileDialog, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
 )
@@ -933,6 +933,95 @@ def _is_multi_project(proj):
     return str(proj.get("kind") or "").strip().lower() == "multi" or isinstance(proj.get("multi"), dict)
 
 
+def _is_dual_project(proj):
+    if not isinstance(proj, dict):
+        return False
+    return str(proj.get("kind") or "").strip().lower() == "dual" or isinstance(proj.get("dual"), dict)
+
+
+def _dual_config(proj):
+    d = proj.get("dual") if isinstance(proj, dict) else None
+    return d if isinstance(d, dict) else {}
+
+
+def _find_dual_profile(profs, want_wai=False, want_krea=False, fallback=0):
+    for i, p in enumerate(profs or []):
+        nm = str(p.get("name") or "").lower()
+        eng = str(p.get("engine") or "").lower()
+        if want_wai and ("wai" in nm or "illustrious" in nm):
+            return i
+        if want_krea and (eng == "krea2" or "krea 2" in nm or "krea2" in nm):
+            return i
+    return max(0, min(int(fallback or 0), max(0, len(profs or []) - 1)))
+
+
+def _dual_default_loras(prof, project_name):
+    """LoRAs for a new dual stage: current project's saved set, else last saved set, else profile global."""
+    try:
+        store = prof.get("project_loras") or {}
+        if project_name and store.get(project_name):
+            return copy.deepcopy(store.get(project_name) or [])
+        for v in store.values():
+            if v:
+                return copy.deepcopy(v or [])
+        return copy.deepcopy(prof.get("loras") or [])
+    except Exception:
+        return []
+
+
+def default_dual_config(cfg):
+    """Default general dual-sampling project: WAI (E:8189) -> Krea2 (C:8188)."""
+    cfg = cfg or {}
+    profs = cfg.get("profiles") or []
+    cur = int(cfg.get("profile") or 0)
+    wai_i = _find_dual_profile(profs, want_wai=True, fallback=cur)
+    krea_i = _find_dual_profile(profs, want_krea=True, fallback=cur)
+    wai = profs[wai_i] if profs else {}
+    krea = profs[krea_i] if profs else {}
+    try:
+        cur_name = str((cfg.get("projects") or [])[int(cfg.get("project", 0))].get("name") or "")
+    except Exception:
+        cur_name = ""
+    def _f(v, d):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return d
+    def _i(v, d):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return d
+    return {
+        "count": 1,
+        "seed": "",
+        "stage1": {
+            "profile": wai_i,
+            "prompt": "",
+            "negative": "",
+            "loras": _dual_default_loras(wai, cur_name),
+            "preset_resolution": "无",
+            "width": 1536,
+            "height": 640,
+            "steps": _i(wai.get("ui_steps"), 28),
+            "cfg": _f(wai.get("ui_cfg"), 6.0),
+            "denoise": 1.0,
+        },
+        "stage2": {
+            "profile": krea_i,
+            "prompt": "",
+            "negative": "",
+            "loras": _dual_default_loras(krea, cur_name),
+            "preset_resolution": "3440×1440",
+            "width": 3440,
+            "height": 1440,
+            "steps": _i(krea.get("ui_steps"), 8),
+            "cfg": _f(krea.get("ui_cfg"), 1.0),
+            "denoise": 0.45,
+        },
+    }
+
+
 MULTI_GROUP_KEYS = ("scene", "negative", "left", "right", "count", "split",
                     "global_strength", "region_strength", "mode", "compose", "enabled", "seed")
 
@@ -1612,6 +1701,198 @@ class LoraDialog(QDialog):
         return {n: note.text().strip() for n, cb, sp, note, thumb in self.rows}
 
 
+class DualDialog(QDialog):
+    """General two-stage sampler: each stage has its own model, prompt, LoRA,
+    resolution, steps/CFG and denoise. Stage 2 uses stage 1's image as img2img."""
+    def __init__(self, parent, cfg, dual=None, project_name=""):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.loras = {}
+        self.widgets = {}
+        base = default_dual_config(cfg)
+        src = dual if isinstance(dual, dict) else {}
+        self.dual = copy.deepcopy(base)
+        for sk in ("stage1", "stage2"):
+            if isinstance(src.get(sk), dict):
+                self.dual[sk].update(copy.deepcopy(src[sk]))
+        self.dual["count"] = int(src.get("count", base.get("count", 1)) or 1)
+        self.dual["seed"] = str(src.get("seed", base.get("seed", "")) or "").strip()
+        for sk in ("stage1", "stage2"):
+            self.dual[sk].setdefault("prompt", "")
+            self.dual[sk].setdefault("negative", "")
+            self.dual[sk].setdefault("loras", [])
+            self.dual[sk].setdefault("preset_resolution", "无")
+            self.dual[sk].setdefault("denoise", 1.0 if sk == "stage1" else 0.45)
+        self.result_dual = None
+        self.setWindowTitle("双采样设置" + ((" — " + project_name) if project_name else ""))
+        self.resize(1360, 900)
+        root = QVBoxLayout(self)
+        tip = QLabel(
+            "双采样：① 首采（文生图）→ ② 二采（用首采图做 img2img）。\n"
+            "两个阶段可以任意选模型/环境（C盘 8188 / E盘 8189 会自动跨服务器传图），各自独立 prompt、LoRA、分辨率、步数/CFG、denoise。\n"
+            "② denoise 建议 0.25–0.60：太低只改细节，太高会改构图；② 的宽高可以不同于 ①，会自动缩放后再细化。")
+        tip.setWordWrap(True)
+        root.addWidget(tip)
+        row = QHBoxLayout()
+        for sk, title in (("stage1", "① 首采（文生图）"), ("stage2", "② 二采（img2img 细化）")):
+            box = QGroupBox(title)
+            v = QVBoxLayout(box)
+            st = self.dual[sk]
+            profs = cfg.get("profiles") or []
+            pr_combo = QComboBox()
+            for p in profs:
+                pr_combo.addItem(str(p.get("name") or "?"))
+            pr_combo.setCurrentIndex(max(0, min(int(st.get("profile", 0) or 0), max(0, len(profs) - 1))))
+            pr_combo.currentIndexChanged.connect(lambda _i, k=sk: self._update_lora_label(k))
+            v.addWidget(QLabel("模型 / 环境"))
+            v.addWidget(pr_combo)
+
+            lrow = QHBoxLayout()
+            lb = QPushButton("选择 LoRA…")
+            lb.clicked.connect(lambda _c=False, k=sk: self._pick_loras(k))
+            lrow.addWidget(lb)
+            ll = QLabel("")
+            ll.setWordWrap(True)
+            ll.setStyleSheet("color:#555;")
+            lrow.addWidget(ll, 1)
+            v.addLayout(lrow)
+
+            v.addWidget(QLabel("正面提示词"))
+            pe = QPlainTextEdit()
+            pe.setPlainText(str(st.get("prompt") or ""))
+            pe.setMinimumHeight(170)
+            v.addWidget(pe)
+            v.addWidget(QLabel("负向提示词"))
+            ne = QPlainTextEdit()
+            ne.setPlainText(str(st.get("negative") or ""))
+            ne.setMinimumHeight(90)
+            v.addWidget(ne)
+
+            rr = QHBoxLayout()
+            pc = QComboBox()
+            pc.addItems(RESOLUTION_PRESETS)
+            preset = str(st.get("preset_resolution") or "无").strip() or "无"
+            ix = pc.findText(preset)
+            pc.setCurrentIndex(ix if ix >= 0 else 0)
+            rr.addWidget(QLabel("预设"))
+            rr.addWidget(pc, 1)
+            sw = QSpinBox(); sw.setRange(64, 8192); sw.setSingleStep(64); sw.setValue(int(st.get("width", 1024) or 1024))
+            sh = QSpinBox(); sh.setRange(64, 8192); sh.setSingleStep(64); sh.setValue(int(st.get("height", 1024) or 1024))
+            rr.addWidget(QLabel("宽")); rr.addWidget(sw)
+            rr.addWidget(QLabel("高")); rr.addWidget(sh)
+            v.addLayout(rr)
+
+            rr2 = QHBoxLayout()
+            ss = QSpinBox(); ss.setRange(1, 150); ss.setValue(int(st.get("steps", 20) or 20))
+            sc = QDoubleSpinBox(); sc.setRange(0.5, 20.0); sc.setSingleStep(0.5); sc.setDecimals(2); sc.setValue(float(st.get("cfg", 1.0) or 1.0))
+            dn = QDoubleSpinBox(); dn.setRange(0.0, 1.0); dn.setSingleStep(0.05); dn.setDecimals(2); dn.setValue(float(st.get("denoise", 1.0 if sk == "stage1" else 0.45)))
+            if sk == "stage1":
+                dn.setValue(1.0)
+                dn.setEnabled(False)
+                dn.setToolTip("首采是文生图，denoise 固定 1.0")
+            rr2.addWidget(QLabel("步数")); rr2.addWidget(ss)
+            rr2.addWidget(QLabel("CFG")); rr2.addWidget(sc)
+            rr2.addWidget(QLabel("denoise")); rr2.addWidget(dn)
+            v.addLayout(rr2)
+
+            self.loras[sk] = copy.deepcopy(st.get("loras") or [])
+            self.widgets[sk] = {"profile": pr_combo, "lora_lbl": ll, "prompt": pe, "negative": ne,
+                                "preset": pc, "width": sw, "height": sh, "steps": ss, "cfg": sc, "denoise": dn}
+            row.addWidget(box, 1)
+        root.addLayout(row, 1)
+        bot = QHBoxLayout()
+        cp = QPushButton("复制 ① 提示词 → ②")
+        cp.clicked.connect(self._copy_prompt)
+        bot.addWidget(cp)
+        bot.addSpacing(12)
+        bot.addWidget(QLabel("数量"))
+        self.sp_count = QSpinBox(); self.sp_count.setRange(1, 99); self.sp_count.setValue(int(self.dual.get("count", 1) or 1)); self.sp_count.setFixedWidth(64)
+        bot.addWidget(self.sp_count)
+        bot.addWidget(QLabel("种子"))
+        self.ed_seed = QLineEdit(str(self.dual.get("seed") or ""))
+        self.ed_seed.setPlaceholderText("留空=随机；0–2147483647")
+        self.ed_seed.setFixedWidth(180)
+        bot.addWidget(self.ed_seed)
+        bot.addStretch(1)
+        ok = QPushButton("保存")
+        ok.setObjectName("primary")
+        ok.clicked.connect(self._accept)
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(self.reject)
+        bot.addWidget(ok); bot.addWidget(cancel)
+        root.addLayout(bot)
+        for sk in ("stage1", "stage2"):
+            self._update_lora_label(sk)
+
+    def _profile(self, sk):
+        try:
+            idx = int(self.widgets[sk]["profile"].currentIndex())
+            return self.cfg["profiles"][idx], idx
+        except Exception:
+            return {}, 0
+
+    def _update_lora_label(self, sk):
+        try:
+            names = ["%s ×%.2f" % (str(x.get("name") or "?"), float(x.get("strength", 0.8) or 0)) for x in self.loras.get(sk) or []]
+            self.widgets[sk]["lora_lbl"].setText("、".join(names) if names else "（无 LoRA）")
+        except Exception:
+            pass
+
+    def _pick_loras(self, sk):
+        prof, _idx = self._profile(sk)
+        lora_dir = profile_lora_dir(prof)
+        try:
+            names = available_loras(prof)
+        except Exception:
+            names = []
+        selected = copy.deepcopy(self.loras.get(sk) or [])
+        if not names and not selected:
+            QMessageBox.information(self, "没有 LoRA", "当前环境没有找到 LoRA 文件。\n\n目录：%s" % (lora_dir or "（未找到）"))
+            return
+        dlg = LoraDialog(self, names, selected, lora_dir, notes=load_lora_notes(),
+                         model_label=engine_display_name(profile_engine(prof)),
+                         default_weights=self.cfg.get("lora_default_weights") or {},
+                         blocked_names=set(scan_loras(prof)) - set(names))
+        if dlg.exec() == QDialog.Accepted:
+            self.loras[sk] = dlg.result_loras()
+            self._update_lora_label(sk)
+
+    def _copy_prompt(self):
+        self.widgets["stage2"]["prompt"].setPlainText(self.widgets["stage1"]["prompt"].toPlainText())
+        self.widgets["stage2"]["negative"].setPlainText(self.widgets["stage1"]["negative"].toPlainText())
+
+    def _accept(self):
+        out = {"count": int(self.sp_count.value()), "seed": self.ed_seed.text().strip(), "stage1": {}, "stage2": {}}
+        if out["seed"]:
+            if parse_seed_input(out["seed"]) is None:
+                QMessageBox.warning(self, "种子", "种子必须是 0–2147483647 的整数；留空随机。")
+                return
+        for sk in ("stage1", "stage2"):
+            w = self.widgets[sk]
+            prof, idx = self._profile(sk)
+            preset = str(w["preset"].currentText() or "无").strip() or "无"
+            out[sk] = {
+                "profile": idx,
+                "prompt": w["prompt"].toPlainText().strip(),
+                "negative": w["negative"].toPlainText().strip(),
+                "loras": filter_lora_entries(copy.deepcopy(self.loras.get(sk) or []), prof),
+                "preset_resolution": preset,
+                "width": int(w["width"].value()),
+                "height": int(w["height"].value()),
+                "steps": int(w["steps"].value()),
+                "cfg": float(w["cfg"].value()),
+                "denoise": 1.0 if sk == "stage1" else float(w["denoise"].value()),
+            }
+        if not out["stage1"]["prompt"]:
+            QMessageBox.warning(self, "提示", "① 首采的正面提示词不能为空。")
+            return
+        if not out["stage2"]["prompt"]:
+            out["stage2"]["prompt"] = out["stage1"]["prompt"]
+            out["stage2"]["negative"] = out["stage2"]["negative"] or out["stage1"]["negative"]
+        self.result_dual = out
+        self.accept()
+
+
 def output_file_name(project_no, charname, seq):
     base = auto_gen.safe_name(charname or "人物")
     return "%02d_%s_%03d.png" % (project_no, base, seq)
@@ -1901,6 +2182,247 @@ class GenerateWorker(QThread):
             ws.close()
         self.sig_done.emit(completed, new_files)
 
+
+
+class DualWorker(GenerateWorker):
+    """Two-stage sampler worker with cross-ComfyUI image handoff.
+
+    Stage 1 is text-to-image on stage1's server; stage 2 uploads the stage-1
+    image to stage2's server and runs img2img (denoise from stage2). Each
+    stage uses its own model/env, prompt, LoRA, resolution, steps/CFG.
+    """
+    def __init__(self, cfg, state, jobs, stop_event, comfy_out, target_out):
+        super().__init__(cfg, state, jobs, stop_event, comfy_out, target_out)
+        self._ws_map = {}
+
+    def _ws_for(self, server):
+        server = str(server or "").rstrip("/")
+        if server in self._ws_map:
+            return self._ws_map[server]
+        client_id = str(uuid.uuid4())
+        ws = None
+        try:
+            ws = auto_gen.ComfyProgressWS(server, client_id)
+            ws.connect()
+        except Exception:
+            ws = None
+        if ws is None:
+            try:
+                self.sig_step_eta.emit(-4.0, 0, 0)
+            except Exception:
+                pass
+        self._ws_map[server] = (ws, client_id)
+        return ws, client_id
+
+    @staticmethod
+    def _first_image(hist):
+        for node_out in (hist.get("outputs") or {}).values():
+            for img in (node_out.get("images") or []):
+                fn = img.get("filename")
+                if fn:
+                    return img
+        return None
+
+    @staticmethod
+    def _detail_from_hist(hist):
+        status = hist.get("status") or {}
+        for item in (status.get("messages") or []):
+            try:
+                if isinstance(item, (list, tuple)) and len(item) >= 2 and item[0] == "execution_error":
+                    d = item[1] or {}
+                    node = str(d.get("node_type") or d.get("node_id") or "").strip()
+                    msg = str(d.get("exception_message") or "").strip()
+                    return ("%s：%s" % (node, msg)) if node else msg
+            except Exception:
+                pass
+        return "执行失败（看 ComfyUI 日志）"
+
+    def _run_graph(self, server, graph, stage_label):
+        """Submit a graph, optionally read step ETA, wait for history; returns (pid, hist) or (None, None)."""
+        server = str(server or "").rstrip("/")
+        ws, client_id = self._ws_for(server)
+        try:
+            resp = auto_gen.post_json(server + "/prompt", {"prompt": graph, "client_id": client_id})
+            pid = str(resp["prompt_id"])
+        except Exception as e:
+            self.sig_log.emit("[错误] %s提交失败：%s" % (stage_label, e))
+            return None, None
+        t0 = time.time()
+        tracker = {"value": None, "time": None, "intervals": []}
+        self.sig_step_eta.emit(-1.0, 0, 0)
+        hist = None
+        last_hist = 0.0
+        while time.time() - t0 < 1800:
+            if self.stop.is_set():
+                break
+            if ws is not None:
+                try:
+                    msg = ws.recv_json(timeout=0.15)
+                except Exception:
+                    msg = None
+                if msg:
+                    self._handle_step_message(msg, pid, tracker)
+            now = time.time()
+            if now - last_hist >= 1.0:
+                last_hist = now
+                try:
+                    h = auto_gen.get_json(server + "/history/" + pid)
+                except Exception:
+                    h = {}
+                if pid in h:
+                    hist = h[pid]
+                    break
+            if ws is None:
+                time.sleep(0.2)
+        if hist is None:
+            if self.stop.is_set():
+                self.sig_log.emit("[停止] %s已中止" % stage_label)
+            else:
+                self.sig_log.emit("[超时] %s 等待 1800 秒未完成" % stage_label)
+            return pid, None
+        self.sig_step_eta.emit(-3.0, 0, 0)
+        if str((hist.get("status") or {}).get("status_str") or "").strip().lower() == "error":
+            self.sig_log.emit("[ComfyUI错误] %s：%s" % (stage_label, self._detail_from_hist(hist)))
+            return pid, None
+        return pid, hist
+
+    def run(self):
+        cfg = self.cfg
+        done = self.state.setdefault("done", {})
+        new_files = []
+        completed = True
+        project_no = int(cfg.get("project", 0)) + 1
+        seq_map = {}
+        for j in self.jobs:
+            sk = (j["pi"], j.get("charname") or "双采样")
+            if sk not in seq_map:
+                seq_map[sk] = next_output_seq(self.target_out, project_no, sk[1])
+        try:
+            for idx, j in enumerate(self.jobs, 1):
+                if self.stop.is_set():
+                    completed = False
+                    break
+                key = j["key"]
+                if cfg.get("resume", True):
+                    rec = done.get(key)
+                    if rec:
+                        f = os.path.join(self.target_out, rec.get("file", ""))
+                        if rec.get("file") and os.path.exists(f):
+                            self.sig_progress.emit(idx, len(self.jobs))
+                            self.sig_log.emit("[%d/%d] 跳过（已完成） %s" % (idx, len(self.jobs), j.get("charname")))
+                            continue
+                seed = j.get("seed")
+                if seed is None:
+                    seed = pick_job_seed(None, idx)
+                seed = int(seed)
+                s1, s2 = j["stages"][0], j["stages"][1]
+                srv1, srv2 = s1["server"], s2["server"]
+                charname = j.get("charname") or "双采样"
+                t0 = time.time()
+                try:
+                    # Free the other server's model before stage 1 so both model
+                    # families don't fight for the same 8GB GPU.
+                    if srv1 != srv2:
+                        auto_gen.free_server(srv2)
+                    g1 = auto_gen.build_graph(s1["graph_cfg"], s1["prompt"], s1["negative"], seed,
+                                              "%s_s1" % j["prefix"])
+                    self.sig_log.emit("[双采样 %d/%d] ①首采 %s × %s..." % (
+                        idx, len(self.jobs), s1["profile_name"], "%dx%d" % (s1["width"], s1["height"])))
+                    pid1, hist1 = self._run_graph(srv1, g1, "①首采")
+                    if hist1 is None:
+                        completed = False
+                        break
+                    img1 = self._first_image(hist1)
+                    if not img1:
+                        self.sig_log.emit("[错误] ①首采没有返回图片")
+                        completed = False
+                        break
+                    data1 = auto_gen.fetch_image_bytes(srv1, img1.get("filename"), img1.get("subfolder", ""), img1.get("type", "output"))
+                    tmp = tempfile.NamedTemporaryFile(prefix="cp_dual_", suffix=".png", delete=False)
+                    try:
+                        tmp.write(data1)
+                        tmp.close()
+                        uploaded = auto_gen.upload_image(srv2, tmp.name)
+                    finally:
+                        try:
+                            os.unlink(tmp.name)
+                        except Exception:
+                            pass
+                    auto_gen.free_server(srv1)
+                    self.sig_log.emit("[双采样 %d/%d] ②二采 %s × %s, denoise=%.2f..." % (
+                        idx, len(self.jobs), s2["profile_name"], "%dx%d" % (s2["width"], s2["height"]),
+                        float(s2.get("denoise", 0.45))))
+                    g2 = auto_gen.build_graph(s2["graph_cfg"], s2["prompt"], s2["negative"], seed,
+                                              "%s_s2" % j["prefix"], init_image=uploaded)
+                    pid2, hist2 = self._run_graph(srv2, g2, "②二采")
+                    if hist2 is None:
+                        completed = False
+                        break
+                    img2 = self._first_image(hist2)
+                    if not img2:
+                        self.sig_log.emit("[错误] ②二采没有返回图片")
+                        completed = False
+                        break
+                    data2 = auto_gen.fetch_image_bytes(srv2, img2.get("filename"), img2.get("subfolder", ""), img2.get("type", "output"))
+                    sk = (j["pi"], charname)
+                    seq = seq_map.get(sk, 1)
+                    os.makedirs(self.target_out, exist_ok=True)
+                    dst, seq = alloc_output_path(self.target_out, project_no, charname, seq)
+                    with open(dst, "wb") as f:
+                        f.write(data2)
+                    seq_map[sk] = seq
+                    final_names = [os.path.basename(dst)]
+                    new_files.append(dst)
+                    # sidecar: stage-2 fields at top level + full dual recipe
+                    try:
+                        job_meta = {"char": j["char"], "pi": j["pi"], "k": j["k"], "count": j["count"],
+                                    "charname": charname, "prompt": s2["prompt"], "negative": s2["negative"],
+                                    "loras": s2["loras"]}
+                        meta = image_meta.build_run_meta(s2["graph_cfg"], job_meta, seed, pid2, dst,
+                                                         profile_name=s2.get("profile_name"))
+                        meta["params"]["denoise"] = float(s2.get("denoise", 0.45))
+                        meta["source"] = "dual"
+                        def _st(s, pid):
+                            return {"profile": s.get("profile_name"), "prompt": s["prompt"], "negative": s["negative"],
+                                    "loras": s["loras"], "width": s["width"], "height": s["height"],
+                                    "steps": s["steps"], "cfg": s["cfg"], "denoise": s.get("denoise", 1.0),
+                                    "prompt_id": str(pid or "")}
+                        meta["dual"] = {"stage1": _st(s1, pid1), "stage2": _st(s2, pid2)}
+                        image_meta.write_sidecar(dst, meta)
+                        try:
+                            image_library.upsert_generated(dst, IMAGE_DB_PATH)
+                        except Exception as e:
+                            self.sig_log.emit("[索引] %s" % e)
+                    except Exception as e:
+                        self.sig_log.emit("[元数据] %s" % e)
+                    done[key] = {"file": final_names[0], "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+                    try:
+                        auto_gen.save_state(self.state)
+                    except Exception:
+                        pass
+                    try:
+                        add_stat_record({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "date": time.strftime("%Y-%m-%d"),
+                                         "seconds": round(time.time() - t0, 2), "project": j.get("char", ""),
+                                         "char": j.get("pi"), "k": j.get("k")})
+                    except Exception:
+                        pass
+                    dur = time.time() - t0
+                    self.sig_job_seconds.emit(dur)
+                    self.sig_progress.emit(idx, len(self.jobs))
+                    self.sig_log.emit("[%d/%d] %s 第%d/%d张  %.1fs  %s" % (
+                        idx, len(self.jobs), charname, j["k"], j["count"], dur, ", ".join(final_names)))
+                except Exception as e:
+                    self.sig_log.emit("[双采样异常] %s" % e)
+                    completed = False
+                    break
+        finally:
+            for ws, _cid in self._ws_map.values():
+                try:
+                    if ws is not None:
+                        ws.close()
+                except Exception:
+                    pass
+        self.sig_done.emit(completed, new_files)
 
 
 class ProjectRolesPanel(QWidget):
@@ -2471,6 +2993,10 @@ class MainWindow(QMainWindow):
         self.btn_add_multi.setToolTip("新建双人项目：左右角色各自写 prompt、共享场景/负面/LoRA；可加入项目队列")
         self.btn_add_multi.clicked.connect(self.add_multi_project)
         top.addWidget(self.btn_add_multi)
+        self.btn_add_dual = QPushButton("＋双采样")
+        self.btn_add_dual.setToolTip("新建双采样项目：①首采 → ②二采；两阶段可各自选模型、prompt、LoRA、分辨率、denoise（默认 WAI→Krea2）")
+        self.btn_add_dual.clicked.connect(self.add_dual_project)
+        top.addWidget(self.btn_add_dual)
         self.btn_del_project = QPushButton("－项目")
         self.btn_del_project.clicked.connect(self.remove_char)
         top.addWidget(self.btn_del_project)
@@ -2616,9 +3142,11 @@ class MainWindow(QMainWindow):
         self.cards_layout.addStretch(1)
         self.scroll.setWidget(self.cards_host)
         self.multi_scroll = self._build_multi_editor()
+        self.dual_page = self._build_dual_page()
         self.editor_stack = QStackedWidget()
         self.editor_stack.addWidget(self.scroll)
         self.editor_stack.addWidget(self.multi_scroll)
+        self.editor_stack.addWidget(self.dual_page)
         root.addWidget(self.editor_stack, 1)
 
         add_row = QHBoxLayout()
@@ -2709,6 +3237,15 @@ class MainWindow(QMainWindow):
             for p in self.projects:
                 if str(p.get("name") or "") == str(name or ""):
                     return _is_multi_project(p)
+        except Exception:
+            pass
+        return False
+
+    def _project_name_is_dual(self, name):
+        try:
+            for p in self.projects:
+                if str(p.get("name") or "") == str(name or ""):
+                    return _is_dual_project(p)
         except Exception:
             pass
         return False
@@ -3173,6 +3710,97 @@ class MainWindow(QMainWindow):
             return False
         self.append_log("[错误] 找不到 ComfyUI 启动脚本：%s" % (bat or "（未配置）"))
         return False
+
+    def _build_dual_page(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(24, 28, 24, 24)
+        title = QLabel("双采样项目")
+        title.setStyleSheet("font-size: 20px; font-weight: bold; color: #1f3a5f;")
+        lay.addWidget(title)
+        self.lbl_dual_summary = QLabel("")
+        self.lbl_dual_summary.setWordWrap(True)
+        self.lbl_dual_summary.setStyleSheet("font-size: 14px; color:#333; line-height: 1.6;")
+        self.lbl_dual_summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(self.lbl_dual_summary)
+        self.btn_dual_edit = QPushButton("双采样设置…")
+        self.btn_dual_edit.setToolTip("设置 ①首采 / ②二采 的模型、提示词、LoRA、分辨率、denoise；两阶段顺序可任意")
+        self.btn_dual_edit.clicked.connect(self.edit_dual_project)
+        lay.addWidget(self.btn_dual_edit, 0, Qt.AlignLeft)
+        tip = QLabel("① 首采是文生图；② 二采用首采图做 img2img，denoise 建议 0.25–0.60。\n"
+                     "两个阶段可以是不同环境（C盘8188 / E盘8189），程序会自动启动并跨服务器传图。\n"
+                     "本项目不需要人物卡片；点“开始生成”/队列即可按当前双采样设置跑。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:#666; font-size: 13px;")
+        lay.addWidget(tip)
+        lay.addStretch(1)
+        return w
+
+    def _refresh_dual_page(self):
+        try:
+            proj = self.projects[self.pidx]
+            d = _dual_config(proj)
+            profs = self.cfg.get("profiles") or []
+            def _st(sk):
+                st = d.get(sk) or {}
+                try:
+                    p = profs[int(st.get("profile", 0))]
+                    pname = str(p.get("name") or "?")
+                except Exception:
+                    pname = "?"
+                preset = str(st.get("preset_resolution") or "无")
+                res = preset if preset != "无" else "%dx%d" % (int(st.get("width", 0) or 0), int(st.get("height", 0) or 0))
+                loras = st.get("loras") or []
+                return ("%s | 分辨率 %s | %d步 / CFG %.2f | denoise %.2f | LoRA %d 个 | prompt %d 字" % (
+                    pname, res, int(st.get("steps", 0) or 0), float(st.get("cfg", 0) or 0),
+                    float(st.get("denoise", 1.0) or 0), len(loras), len(str(st.get("prompt") or ""))))
+            self.lbl_dual_summary.setText(
+                "① 首采：%s\n② 二采：%s\n数量 %d | 种子 %s" % (
+                    _st("stage1"), _st("stage2"), int(d.get("count", 1) or 1),
+                    str(d.get("seed") or "").strip() or "留空-随机"))
+        except Exception:
+            pass
+
+    def add_dual_project(self):
+        if self.queue_running or (self.worker and self.worker.isRunning()):
+            QMessageBox.information(self, "提示", "生成/队列运行中不能新增项目；可以先切换查看或编辑其他项目。")
+            return
+        name, ok = QInputDialog.getText(self, "新建双采样项目", "项目名（也会作为文件名前缀）：", text="WAI→Krea2")
+        if not ok or not name.strip():
+            return
+        name = name.strip()
+        if any(p["name"] == name for p in self.projects):
+            QMessageBox.information(self, "提示", "已经有同名项目了，换个名字。")
+            return
+        self._store_current_project_lora()
+        self.save_ui()
+        proj = {"name": name, "kind": "dual", "characters": [], "dual": default_dual_config(self.cfg)}
+        self.projects.append(proj)
+        self.pidx = len(self.projects) - 1
+        self.cfg["project"] = self.pidx
+        self.chars = []
+        self._apply_project_run_settings(self.pidx)
+        self.refresh_combo()
+        self.load_char()
+        self.update_lora_label()
+        self.save_config()
+        self.refresh_queue_list()
+        if self.roles_panel.isVisible():
+            self.hide_roles_panel()
+        self.append_log("已新建双采样项目：%s（默认 WAI→Krea2）" % name)
+        self.edit_dual_project()
+
+    def edit_dual_project(self):
+        if not (0 <= self.pidx < len(self.projects)) or not _is_dual_project(self.projects[self.pidx]):
+            return
+        proj = self.projects[self.pidx]
+        dlg = DualDialog(self, self.cfg, _dual_config(proj), str(proj.get("name") or ""))
+        if dlg.exec() == QDialog.Accepted and dlg.result_dual:
+            proj["dual"] = dlg.result_dual
+            self._refresh_dual_page()
+            self.save_config()
+            self.refresh_queue_list()
+            self.append_log("双采样设置已保存：%s" % proj.get("name"))
 
     # ---------------- 双人项目编辑器 ----------------
     def _build_multi_editor(self):
@@ -3731,7 +4359,7 @@ class MainWindow(QMainWindow):
         self.update_lora_label()
         self.save_config()
         self.refresh_queue_list()
-        if _is_multi_project(self.projects[idx]):
+        if _is_multi_project(self.projects[idx]) or _is_dual_project(self.projects[idx]):
             if self.roles_panel.isVisible():
                 self.hide_roles_panel()
         elif self.roles_panel.isVisible():
@@ -3747,6 +4375,15 @@ class MainWindow(QMainWindow):
             self._load_multi_editor()
             if hasattr(self, "editor_stack"):
                 self.editor_stack.setCurrentWidget(self.multi_scroll)
+            if hasattr(self, "btn_add_prompt"):
+                self.btn_add_prompt.setVisible(False)
+                self.btn_clear.setVisible(False)
+            return
+        if 0 <= self.pidx < len(self.projects) and _is_dual_project(self.projects[self.pidx]):
+            self.chars = []
+            self._refresh_dual_page()
+            if hasattr(self, "editor_stack"):
+                self.editor_stack.setCurrentWidget(self.dual_page)
             if hasattr(self, "btn_add_prompt"):
                 self.btn_add_prompt.setVisible(False)
                 self.btn_clear.setVisible(False)
@@ -3838,6 +4475,8 @@ class MainWindow(QMainWindow):
     def save_ui(self):
         if 0 <= self.pidx < len(self.projects) and _is_multi_project(self.projects[self.pidx]):
             self._save_multi_to_project()
+            return
+        if 0 <= self.pidx < len(self.projects) and _is_dual_project(self.projects[self.pidx]):
             return
         self.chars = self.projects[self.pidx]["characters"]
         names = [str(self.chars[i].get("name") or "").strip() for i in range(len(self.chars))]
@@ -4211,10 +4850,11 @@ class MainWindow(QMainWindow):
         self.load_char()
         self.update_lora_label()
         self.save_config()
-        if _is_multi_project(self.projects[project_index]):
+        if _is_multi_project(self.projects[project_index]) or _is_dual_project(self.projects[project_index]):
             if self.roles_panel.isVisible():
                 self.hide_roles_panel()
-            self.append_log("已跳转到双人项目 [%02d] %s" % (
+            self.append_log("已跳转到%s项目 [%02d] %s" % (
+                "双人" if _is_multi_project(self.projects[project_index]) else "双采样",
                 project_index + 1, self.projects[project_index]["name"]))
             return True
         if 0 <= char_index < len(self.cards):
@@ -4242,6 +4882,9 @@ class MainWindow(QMainWindow):
             return
         if not (0 <= project_index < len(self.projects)):
             return
+        if _is_dual_project(self.projects[project_index]):
+            self.hide_roles_panel()
+            return
         try:
             self.save_ui()
         except Exception:
@@ -4268,6 +4911,9 @@ class MainWindow(QMainWindow):
     def _refresh_roles_panel(self):
         try:
             if getattr(self, "roles_panel", None) is not None and self.roles_panel.isVisible():
+                if 0 <= self.pidx < len(self.projects) and _is_dual_project(self.projects[self.pidx]):
+                    self.hide_roles_panel()
+                    return
                 self.roles_panel.refresh()
         except Exception:
             pass
@@ -4386,6 +5032,17 @@ class MainWindow(QMainWindow):
     # ---------------- 项目队列 ----------------
     def _queue_lora_text(self, project_name):
         try:
+            if self._project_name_is_dual(project_name):
+                for p in self.projects:
+                    if str(p.get("name") or "") == str(project_name or ""):
+                        d = _dual_config(p)
+                        names = []
+                        for l in ((d.get("stage2") or {}).get("loras") or []):
+                            n = str(l.get("name") or "")
+                            if n.lower().endswith(".safetensors"):
+                                n = n[:-len(".safetensors")]
+                            names.append(n)
+                        return "、".join(names) if names else "无"
             prof = self.cfg["profiles"][int(self.model_combo.currentIndex())]
             store = prof.get("project_loras") or {}
             if self._project_name_is_multi(project_name):
@@ -4412,6 +5069,15 @@ class MainWindow(QMainWindow):
         try:
             if _is_multi_project(proj):
                 return _multi_job_count(proj)
+            if _is_dual_project(proj):
+                d = _dual_config(proj)
+                st1 = d.get("stage1") or {}
+                st2 = d.get("stage2") or {}
+                if not str(st1.get("prompt") or "").strip():
+                    return 0
+                if not str(st2.get("prompt") or "").strip() and not str(st1.get("prompt") or "").strip():
+                    return 0
+                return max(1, int(d.get("count", 1) or 1))
             return sum(max(1, int(c.get("count", 1)))
                        for c in proj.get("characters", [])
                        if _char_enabled(c) and (c.get("prompt") or "").strip())
@@ -4474,6 +5140,17 @@ class MainWindow(QMainWindow):
                 except Exception:
                     ng = 0
                 text = "[%02d] %s  ·  双人%d组/%d张  ·  LoRA: %s" % (idx + 1, name, ng, jobs, lora)
+            elif _is_dual_project(proj):
+                d = _dual_config(proj)
+                try:
+                    p1 = (self.cfg["profiles"][int((d.get("stage1") or {}).get("profile", 0))].get("name") or "?")
+                except Exception:
+                    p1 = "?"
+                try:
+                    p2 = (self.cfg["profiles"][int((d.get("stage2") or {}).get("profile", 0))].get("name") or "?")
+                except Exception:
+                    p2 = "?"
+                text = "[%02d] %s  ·  双采样%d张  ·  %s→%s" % (idx + 1, name, jobs, p1, p2)
             else:
                 active = sum(1 for c in proj.get("characters", [])
                              if _char_enabled(c) and (c.get("prompt") or "").strip())
@@ -4641,6 +5318,7 @@ class MainWindow(QMainWindow):
         self.btn_start.setEnabled(False)
         self.btn_add_project.setEnabled(False)
         self.btn_add_multi.setEnabled(False)
+        self.btn_add_dual.setEnabled(False)
         self.btn_del_project.setEnabled(False)
         self.append_log("—— 项目队列开始：%d 个项目%s ——" % (
             len(valid), ("；跳过空项目：" + "、".join(skipped)) if skipped else ""))
@@ -4725,6 +5403,7 @@ class MainWindow(QMainWindow):
         self._update_queue_after_button()
         self.btn_add_project.setEnabled(True)
         self.btn_add_multi.setEnabled(True)
+        self.btn_add_dual.setEnabled(True)
         self.btn_del_project.setEnabled(True)
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
@@ -4790,7 +5469,185 @@ class MainWindow(QMainWindow):
             pr["cfg"] = float(cfg["cfg"])
         return cfg
 
+    def start_dual_run(self):
+        """Run a dual-sampling project: stage1 t2i -> stage2 img2img, each with own profile."""
+        cfg = self.collect_config()
+        proj = cfg["projects"][int(cfg.get("project", 0))]
+        pname = str(proj.get("name") or "双采样")
+        d = _dual_config(proj)
+        profs = cfg.get("profiles") or []
+        comfy_out, target_out = effective_paths(cfg)
+        stages = []
+        stage1_prompt = ""
+        stage1_negative = ""
+        for key in ("stage1", "stage2"):
+            sd = d.get(key) or {}
+            try:
+                pi = max(0, min(int(sd.get("profile", cfg.get("profile", 0))), max(0, len(profs) - 1)))
+            except (TypeError, ValueError):
+                pi = int(cfg.get("profile", 0))
+            prof = profs[pi]
+            engine = profile_engine(prof)
+            scfg = copy.deepcopy(cfg)
+            scfg["profile"] = pi
+            scfg["server"] = prof.get("server", cfg.get("server", ""))
+            scfg["engine"] = engine
+            if engine == "anima":
+                scfg["anima_unet"] = str(prof.get("anima_unet") or "anima-base-v1.0.safetensors").strip()
+                scfg["anima_clip"] = str(prof.get("anima_clip") or "qwen_3_06b_base.safetensors").strip()
+                scfg["anima_vae"] = str(prof.get("anima_vae") or "qwen_image_vae.safetensors").strip()
+                scfg["checkpoint"] = str(prof.get("checkpoint") or scfg["anima_unet"])
+                scfg["sampler_name"] = "er_sde"
+                scfg["scheduler"] = "simple"
+            elif engine == "krea2":
+                scfg["krea_unet"] = str(prof.get("krea_unet") or prof.get("checkpoint") or "krea2_turbo_fp8.safetensors").strip()
+                scfg["krea_clip"] = str(prof.get("krea_clip") or "qwen3vl_4b_fp8_scaled.safetensors").strip()
+                scfg["krea_vae"] = str(prof.get("krea_vae") or "qwen_image_vae.safetensors").strip()
+                scfg["krea_sampler"] = str(prof.get("krea_sampler") or "euler").strip() or "euler"
+                scfg["krea_scheduler"] = str(prof.get("krea_scheduler") or "simple").strip() or "simple"
+                scfg["sampler_name"] = scfg["krea_sampler"]
+                scfg["scheduler"] = scfg["krea_scheduler"]
+                scfg["checkpoint"] = str(prof.get("checkpoint") or scfg["krea_unet"])
+            else:
+                scfg["checkpoint"] = prof.get("checkpoint", scfg.get("checkpoint", ""))
+                scfg["sampler_name"] = str(prof.get("sampler_name") or cfg.get("sampler_name") or "euler")
+                scfg["scheduler"] = str(prof.get("scheduler") or cfg.get("scheduler") or "normal")
+            # stage LoRAs, filtered to this environment's family; missing skipped
+            loras = []
+            for l in filter_lora_entries(sd.get("loras") or [], prof):
+                nm = str(l.get("name") or "").strip()
+                if not nm:
+                    continue
+                try:
+                    st = float(l.get("strength", 0.8))
+                except (TypeError, ValueError):
+                    st = 0.8
+                loras.append({"name": nm, "strength": st, "note": str(l.get("note") or "")})
+            if loras:
+                try:
+                    avail = set(available_loras(prof))
+                except Exception:
+                    avail = set()
+                miss = [x["name"] for x in loras if x["name"] not in avail]
+                if miss:
+                    self.append_log("[警告] %s 环境找不到 LoRA，已跳过：%s" % (prof.get("name", ""), ", ".join(miss)))
+                    loras = [x for x in loras if x["name"] not in miss]
+            scfg["loras"] = loras
+            preset = str(sd.get("preset_resolution") or "无").strip() or "无"
+            try:
+                w = int(sd.get("width", cfg.get("width", 1024)) or 1024)
+                h = int(sd.get("height", cfg.get("height", 1024)) or 1024)
+            except (TypeError, ValueError):
+                w, h = 1024, 1024
+            if preset != "无":
+                m = re.match(r"^\s*(\d+)\s*[×xX*]\s*(\d+)\s*$", preset)
+                if m:
+                    w, h = int(m.group(1)), int(m.group(2))
+                else:
+                    self.append_log("[提示] %s 预设分辨率无法识别，用自定义宽高：%s" % (key, preset))
+            scfg["width"] = max(64, min(8192, w))
+            scfg["height"] = max(64, min(8192, h))
+            try:
+                scfg["steps"] = max(1, min(150, int(sd.get("steps", cfg.get("steps", 20)) or 20)))
+            except (TypeError, ValueError):
+                scfg["steps"] = int(cfg.get("steps", 20) or 20)
+            try:
+                scfg["cfg"] = max(0.5, min(20.0, float(sd.get("cfg", 1.0) or 1.0)))
+            except (TypeError, ValueError):
+                scfg["cfg"] = 1.0
+            try:
+                scfg["denoise"] = max(0.0, min(1.0, float(sd.get("denoise", 1.0 if key == "stage1" else 0.45))))
+            except (TypeError, ValueError):
+                scfg["denoise"] = 1.0 if key == "stage1" else 0.45
+            prom = str(sd.get("prompt") or "").strip()
+            neg = str(sd.get("negative") or "").strip()
+            if key == "stage1":
+                stage1_prompt, stage1_negative = prom, neg
+            else:
+                if not prom:
+                    prom = stage1_prompt
+                if not neg:
+                    neg = stage1_negative
+            stages.append({"profile": pi, "profile_name": str(prof.get("name") or ""),
+                           "server": scfg["server"], "graph_cfg": scfg,
+                           "prompt": prom, "negative": neg, "loras": loras,
+                           "width": scfg["width"], "height": scfg["height"],
+                           "steps": scfg["steps"], "cfg": scfg["cfg"],
+                           "denoise": scfg["denoise"], "preset_resolution": preset})
+        if not stages[0]["prompt"]:
+            QMessageBox.warning(self, "双采样", "① 首采的正面提示词不能为空，请点“双采样设置…”填写。")
+            return False
+        # Ensure both ComfyUI endpoints (may be C:8188 and E:8189).
+        for i, s in enumerate(stages):
+            if not self.ensure_comfyui(s["graph_cfg"], profs[s["profile"]]):
+                QMessageBox.warning(self, "连不上 ComfyUI",
+                                    "①/②阶段 %d 的 ComfyUI 连不上或启动失败（%s）。\n"
+                                    "请检查对应环境的启动脚本/端口。" % (i + 1, s["profile_name"]))
+                return False
+        cnt = max(1, min(99, int(d.get("count", 1) or 1)))
+        seed_text = str(d.get("seed") or "").strip()
+        seed_base = parse_seed_input(seed_text)
+        if seed_text and seed_base is None:
+            QMessageBox.warning(self, "种子", "双采样种子必须是 0–2147483647 的整数；留空随机。")
+            return False
+        jobs = []
+        for k in range(1, cnt + 1):
+            jseed = pick_job_seed(seed_base, k)
+            key = "dual|%s|%s|%d" % (pname, seed_base if seed_base is not None else "", k)
+            jobs.append({"key": key, "char": pname, "pi": 1, "k": k, "count": cnt,
+                         "charname": "双采样", "prefix": "%s_dual" % auto_gen.safe_name(pname),
+                         "dual": True, "stages": stages, "seed": jseed,
+                         "prompt": stages[1]["prompt"], "negative": stages[1]["negative"],
+                         "loras": stages[1]["loras"]})
+        for dd in (target_out,):
+            try:
+                os.makedirs(dd, exist_ok=True)
+            except Exception:
+                pass
+        try:
+            backup_config_file()
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            self.append_log("[警告] 保存配置失败：%s" % e)
+        state = auto_gen.load_state(cfg) if cfg.get("resume", True) else {"done": {}}
+        self._run_profile = "双采样"
+        self._run_project = pname
+        self._force_clear = None
+        self.stop_event = threading.Event()
+        self.btn_start.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.btn_force_stop.setEnabled(True)
+        self.btn_queue_start.setEnabled(False)
+        self.btn_queue_after.setEnabled(not bool(getattr(self, "queue_running", False)))
+        self.btn_add_project.setEnabled(False)
+        self.btn_add_multi.setEnabled(False)
+        self.btn_add_dual.setEnabled(False)
+        self.btn_del_project.setEnabled(False)
+        self.progress.setRange(0, len(jobs))
+        self.progress.setValue(0)
+        self.lbl_status.setText("生成中 0/%d" % len(jobs))
+        self.append_log("—— 开始：%d 张双采样任务 ——" % len(jobs))
+        self.append_log("项目：%s（双采样）" % pname)
+        for i, s in enumerate(stages):
+            self.append_log("%s：%s | %dx%d | %d步 / CFG %.2f | denoise %.2f | LoRA %d个" % (
+                "①首采" if i == 0 else "②二采", s["profile_name"], s["width"], s["height"],
+                s["steps"], s["cfg"], s["denoise"], len(s["loras"])))
+        self.append_log("出图目录：%s" % target_out)
+        self.worker = DualWorker(cfg, state, jobs, self.stop_event, comfy_out, target_out)
+        self.worker.sig_log.connect(self.append_log)
+        self.worker.sig_job_seconds.connect(self._on_job_seconds)
+        self.worker.sig_step_eta.connect(self._on_step_eta)
+        self.worker.sig_progress.connect(self.on_progress)
+        self.worker.sig_done.connect(self.on_generated)
+        self._reset_run_eta(len(jobs))
+        self.worker.start()
+        return True
+
     def start_run(self):
+        proj0 = self.cfg["projects"][int(self.cfg.get("project", 0))]
+        if _is_dual_project(proj0):
+            return self.start_dual_run()
         self._store_current_project_lora()
         self._save_current_project_run_settings()
         cfg = self.collect_config()
@@ -5026,6 +5883,7 @@ class MainWindow(QMainWindow):
         self.btn_queue_after.setEnabled(not bool(getattr(self, "queue_running", False)))
         self.btn_add_project.setEnabled(False)
         self.btn_add_multi.setEnabled(False)
+        self.btn_add_dual.setEnabled(False)
         self.btn_del_project.setEnabled(False)
         self.progress.setRange(0, len(jobs))
         self.progress.setValue(0)
@@ -5213,6 +6071,7 @@ class MainWindow(QMainWindow):
             self.btn_queue_after.setEnabled(True)
             self.btn_add_project.setEnabled(True)
             self.btn_add_multi.setEnabled(True)
+            self.btn_add_dual.setEnabled(True)
             self.btn_del_project.setEnabled(True)
             if getattr(self, "_queue_after_current", False):
                 if completed and not force_clear:

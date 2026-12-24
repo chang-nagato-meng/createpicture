@@ -105,6 +105,53 @@ def post_no_content(url, payload, timeout=60):
     return True
 
 
+def upload_image(server, path, upload_name=None):
+    """Upload a local image to ComfyUI's input directory; returns the input name.
+
+    Used by the dual-sampling pipeline to hand stage-1 output to a possibly
+    different ComfyUI (C:8188 Krea2 / E:8189 WAI) as stage-2 LoadImage input.
+    """
+    server = str(server or "").rstrip("/")
+    name = upload_name or ("dual_%s%s" % (uuid.uuid4().hex[:12], os.path.splitext(path)[1] or ".png"))
+    boundary = "----cp" + uuid.uuid4().hex
+    with open(path, "rb") as f:
+        data = f.read()
+    head = (
+        "--%s\r\nContent-Disposition: form-data; name=\"image\"; filename=\"%s\"\r\n"
+        "Content-Type: image/png\r\n\r\n" % (boundary, name)
+    ).encode("utf-8")
+    tail = (
+        "\r\n--%s\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n"
+        "--%s--\r\n" % (boundary, boundary)
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        server + "/upload/image", data=head + data + tail,
+        headers={"Content-Type": "multipart/form-data; boundary=" + boundary})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        resp = json.loads(r.read().decode("utf-8"))
+    return str(resp.get("name") or name)
+
+
+def fetch_image_bytes(server, filename, subfolder="", folder_type="output"):
+    """Fetch an output image from a ComfyUI server via /view."""
+    server = str(server or "").rstrip("/")
+    q = urllib.parse.urlencode({
+        "filename": filename, "subfolder": subfolder or "", "type": folder_type or "output",
+    })
+    with urllib.request.urlopen(server + "/view?" + q, timeout=120) as r:
+        return r.read()
+
+
+def free_server(server):
+    """Ask a ComfyUI server to unload models/free VRAM; never raises."""
+    try:
+        post_no_content(str(server or "").rstrip("/") + "/free",
+                        {"unload_models": True, "free_memory": True}, timeout=30)
+        return True
+    except Exception:
+        return False
+
+
 class ComfyProgressWS:
     """Small stdlib-only WebSocket client for ComfyUI progress events.
 
@@ -279,12 +326,42 @@ class ComfyProgressWS:
                 continue
 
 
-def build_graph(cfg, prompt, negative, seed, prefix):
+def apply_img2img_nodes(graph, cfg, init_image, vae_ref, latent_ref):
+    """Add LoadImage -> ImageScale -> VAEEncode and return the new latent ref.
+
+    If init_image is falsy, keep the existing empty-latent reference. Stage 2
+    of the dual workflow uses this so its output resolution can differ from
+    stage 1 (the stage-1 image is scaled to stage-2 width/height first).
+    """
+    if not init_image:
+        return latent_ref
+    graph["20"] = {"class_type": "LoadImage",
+                   "inputs": {"image": init_image}}
+    graph["21"] = {"class_type": "ImageScale",
+                   "inputs": {"image": ["20", 0], "upscale_method": "lanczos",
+                              "width": int(cfg.get("width") or 1024),
+                              "height": int(cfg.get("height") or 1024),
+                              "crop": "center"}}
+    graph["22"] = {"class_type": "VAEEncode",
+                   "inputs": {"pixels": ["21", 0], "vae": vae_ref}}
+    return ["22", 0]
+
+
+def _run_denoise(cfg, init_image):
+    if not init_image:
+        return 1.0
+    try:
+        return max(0.0, min(1.0, float(cfg.get("denoise", 1.0))))
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def build_graph(cfg, prompt, negative, seed, prefix, init_image=None):
     engine = str(cfg.get("engine") or "sdxl").strip().lower()
     if engine == "anima":
-        return build_anima_graph(cfg, prompt, negative, seed, prefix)
+        return build_anima_graph(cfg, prompt, negative, seed, prefix, init_image=init_image)
     if engine == "krea2":
-        return build_krea2_graph(cfg, prompt, negative, seed, prefix)
+        return build_krea2_graph(cfg, prompt, negative, seed, prefix, init_image=init_image)
     graph = {
         "1": {"class_type": "CheckpointLoaderSimple",
               "inputs": {"ckpt_name": cfg["checkpoint"]}},
@@ -305,6 +382,9 @@ def build_graph(cfg, prompt, negative, seed, prefix):
               "inputs": {"images": ["6", 0], "filename_prefix": prefix}},
     }
 
+    latent_ref = apply_img2img_nodes(graph, cfg, init_image, ["1", 2], ["4", 0])
+    graph["5"]["inputs"]["latent_image"] = latent_ref
+    graph["5"]["inputs"]["denoise"] = _run_denoise(cfg, init_image)
     # LoRA：在 CheckpointLoader 之后、CLIP 编码/KSampler 之前串起来
     model_ref = ["1", 0]
     clip_ref = ["1", 1]
@@ -336,7 +416,7 @@ def build_graph(cfg, prompt, negative, seed, prefix):
     return graph
 
 
-def build_anima_graph(cfg, prompt, negative, seed, prefix):
+def build_anima_graph(cfg, prompt, negative, seed, prefix, init_image=None):
     """Anima Base v1.0 graph (SDXL-incompatible; uses UNET + Qwen CLIP + Qwen VAE)."""
     unet = str(cfg.get("anima_unet") or "anima-base-v1.0.safetensors").strip() or "anima-base-v1.0.safetensors"
     clip = str(cfg.get("anima_clip") or "qwen_3_06b_base.safetensors").strip() or "qwen_3_06b_base.safetensors"
@@ -364,6 +444,9 @@ def build_anima_graph(cfg, prompt, negative, seed, prefix):
         "9": {"class_type": "SaveImage",
               "inputs": {"images": ["8", 0], "filename_prefix": prefix}},
     }
+    latent_ref = apply_img2img_nodes(graph, cfg, init_image, ["3", 0], ["6", 0])
+    graph["7"]["inputs"]["latent_image"] = latent_ref
+    graph["7"]["inputs"]["denoise"] = _run_denoise(cfg, init_image)
     # Anima LoRA is model-only in ComfyUI. Chain before KSampler; CLIP stays
     # connected to CLIPLoader directly because these LoRAs carry UNet weights.
     model_ref = ["1", 0]
@@ -390,7 +473,7 @@ def build_anima_graph(cfg, prompt, negative, seed, prefix):
     return graph
 
 
-def build_krea2_graph(cfg, prompt, negative, seed, prefix):
+def build_krea2_graph(cfg, prompt, negative, seed, prefix, init_image=None):
     """Krea 2 (Turbo / Cat Tower) graph: UNET + Qwen3-VL text encoder + Qwen VAE."""
     engine = "krea2"
     unet = str(cfg.get("krea_unet") or cfg.get("checkpoint") or "krea2_turbo_fp8.safetensors").strip() or "krea2_turbo_fp8.safetensors"
@@ -421,6 +504,9 @@ def build_krea2_graph(cfg, prompt, negative, seed, prefix):
         "9": {"class_type": "SaveImage",
               "inputs": {"images": ["8", 0], "filename_prefix": prefix}},
     }
+    latent_ref = apply_img2img_nodes(graph, cfg, init_image, ["3", 0], ["6", 0])
+    graph["7"]["inputs"]["latent_image"] = latent_ref
+    graph["7"]["inputs"]["denoise"] = _run_denoise(cfg, init_image)
     # Krea 2 LoRAs are model-only (DiT blocks); do not chain a CLIP LoRA.
     model_ref = ["1", 0]
     for i, l in enumerate(cfg.get("loras") or []):

@@ -222,7 +222,17 @@ createpicture 使用说明（公开版）
 - 三件套来源：AURORAL-Nostalgia v1.3（GitHub）、RunningHubAI/rh-3.0-lora（HF）、storyaura/z3zz4-k2-4（ModelScope）；模型文件不随仓库分发，请遵守各自许可。
 - 注意：Grok 为二创/拟人设定，与 xAI 官方无关；8GB 卡同时叠三件套会慢；爆显存先降 Z3Z4 或暂时关写实增强。
 
-十五、隐私与内容
+十五、双采样项目（WAI→Krea2 等，2026-12-24）
+-----------------------------------------
+1. 点顶部“＋双采样”新建项目；默认 ①首采 = WAI-illustrious（E盘 8189），②二采 = Krea 2 官方 13G（C盘 8188），denoise 0.45。
+2. 点“双采样设置…”：两个阶段各自可设模型/环境、正/负提示词、LoRA、预设或自定义宽高、步数、CFG、denoise；阶段顺序任意（也可 Krea2→WAI 或同模型）。
+3. ② 是 img2img 细化：程序把 ① 的图传到 ② 的 ComfyUI，自动缩放到 ② 的宽高，再按 ② 的 denoise 重采样；denoise 建议 0.25–0.60（低了只改细节，高了改构图）。① denoise 固定 1.0。
+4. ① 提示词必填；② 留空会自动用 ① 的提示词/负向。两阶段共用一个“数量”和一个“种子”；① 的 LoRA 选 WAI/Illustrious 的，② 的 LoRA 选 Krea2 的（弹窗会按环境过滤）。
+5. 默认 WAI 512–1536 短边出底图、Krea2 再 21:9 细化；② 的宽高和 ① 可以不同。8GB 卡两个模型共用一张显卡时程序会先 free 另一端，速度会慢；C/E 两端 ComfyUI 都会自动检查/启动。
+6. 输出名 `项目序号_双采样_序号.png`；sidecar 的 `dual.stage1` / `dual.stage2` 记录两阶段模型、提示词、LoRA、分辨率、步数/CFG、denoise、prompt_id。队列和“结束后进行”照常可用。
+7. 限制：固定两阶段；不做 mask/inpaint/ControlNet；不支持任意工作流 JSON；② 的图来自 ① 的图，不能跳过 ①。
+
+十六、隐私与内容
 ----------------
 - 不要提交/公开 配置.json、提示词、图库、统计、项目别名、LoRA 备注/预览、未打码的私有截图。
 - preview/ 的 UI 截图只遮挡敏感队列项目名/本机路径；`04-grok-palace.jpg` 是 SFW 示例成图；替换时请确认没有暴露 NSFW、私有项目名、路径、账号。

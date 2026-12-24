@@ -1,5 +1,15 @@
 # 更新记录
 
+## 通用双采样项目（WAI→Krea2 等，2026-12-24 深夜）
+
+- 新增项目类型 `kind:"dual"`：顶部“＋双采样”新建，编辑器内“双采样设置…”；①首采文生图 → ②二采 img2img，任意两个模型/环境、任意顺序；两阶段各自独立正/负 prompt、LoRA、预设/自定义宽高、步数/CFG、denoise。
+- 默认 WAI-illustrious（E盘 8189）→ Krea 2 官方 13G（C盘 8188）；② denoise 0.45；① 1536×640、② 3440×1440（② 可不同分辨率，自动 ImageScale 后再细化）。① prompt 必填，② 留空回退①；数量/种子共用。
+- 跨服务器：首采 `/view` 取回 → 上传二采 `/upload/image` → `LoadImage`；`/free` 在阶段间释放另一端模型（C/E 共用 8GB 显卡）；两个 ComfyUI 自动检查/启动。
+- Worker：新增 `DualWorker`（独立于单模型 worker），支持项目/队列/“结束后进行”、断点续跑、每步 ETA、sidecar `dual` 两阶段记录、统计/图库入库；输出 `NN_双采样_XXX.png`。
+- 图构建：`build_graph` 新增 `init_image`/`denoise`，SDXL/Anima/Krea2 都能 img2img（`LoadImage → ImageScale → VAEEncode → KSampler` 接 `denoise`）；新增 `upload_image` / `fetch_image_bytes` / `free_server`。
+- 验证：四图构建器（SDXL/Anima/Krea2 的 t2i 与 img2img）通过；UI offscreen 双采样项目/对话框/队列 job count 通过；**真实小测**：WAI 512×512（E:8189）→ Krea2 640×640 denoise 0.35（C:8188），48.5s 出图，sidecar `source:"dual"`、两阶段 prompt_id 正确。
+- 限制：固定两阶段，不做 mask/inpaint/ControlNet、不支持任意工作流 JSON；C/E 共用显卡 + 8GB lowvram 会慢；② 必须基于①图。
+
 ## Grok 宫殿示例 + 项目级预设文档（2026-12-24 凌晨）
 
 - Krea2 三件套（极光旧梦 1.3 0.90 + 写实增强 3.1 0.90 + Z3Z4 0.40）首个成图：`39_Grok_001.png`，3440×1440（21:9）、8步、CFG1.0、seed `1286639885`，项目 `[39] kkk` / 角色 `Grok`；Grok 娘金发双马尾 + 黑金哥特裙 + 巴洛克宫殿/吊灯/王座/蕾丝扇；无额外人物。
