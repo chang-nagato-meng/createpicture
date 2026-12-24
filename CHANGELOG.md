@@ -1,5 +1,14 @@
 # 更新记录
 
+## 修复：切换项目时提示词被旧卡片覆盖（2026-12-25 00:14）
+
+- 症状：在项目下拉/跳转切换项目时，目标项目的提示词突然变空或变成上一个项目的卡片（用户反馈“没点进项目还有，点进去就没了”）。
+- 根因：`on_char_changed` / `jump_to_character` 在 `pidx` 切到新项目后调用 `_apply_project_run_settings`，其中模型/预设变化触发 `on_model_changed` → `save_config` → `collect_config` → `save_ui()`；此时 `self.cards` 还是旧项目的卡片、`self.pidx` 已是新项目，`save_ui()` 把旧卡片写进了新项目。
+- 修复：给已加载卡片加归属标记 `_ui_pidx`；`save_ui()` 发现 `_ui_pidx != pidx` 时直接 return，禁止跨项目写卡片；`load_char()` 在 normal / multi / dual 三个出口都写入 `_ui_pidx`。实测 `on_char_changed` 与 `jump_to_character` 跨模型切换均不再覆盖目标提示词。
+- 附带：配置迁移原本会给所有非 multi 的空项目补“人物1”，导致双采样项目每次启动多一个空人物；现在 dual 也跳过补人物。
+- 数据恢复：从 `配置备份` 逐项目取最后一次完好快照恢复，已恢复 `流萤` 5 条、`sfw` 8 条、`kkk` 6 条、`WAFWAFWA` 2 条，`WAI→Krea2` 清掉误写入空人物；全库空 prompt 11 → 正常基线 6。损坏现场保存于 `06_备份与归档\提示词丢失现场_20261225_001340`；修复前备份 `提示词切换bug修复前备份_20261225_001403`。
+- 部署：新 exe SHA256 `3409cf94675ffd27dfe14db87b58890e0e215d7abc9481409efb80538f5da83e`，`--smoke` 0；已重开 app；当前项目 `[37] 流萤`（5 人、各 4 张）；C 队列 0/0。
+
 ## 首次双采样 21:9 实测（2026-12-24 23:57）
 
 - `[42] WAI→Krea2` 跑完 1 张：`42_双采样_001.png`，**3440×1440**，5.41MB，seed `1945521107`；① WAI 1720×720 / 28步 / CFG6.0 / 5 个 LoRA，② Krea2 3440×1440 / 8步 / CFG1.0 / denoise 0.45 / 4 个 LoRA（Krea2 三件套 + 角色 LoRA）；sidecar 的 `dual.stage1` / `dual.stage2`、`source:"dual"` 正常。

@@ -798,6 +798,8 @@ def load_base_config():
             pname = str(pr.get("name") or "项目")
             is_multi = (str(pr.get("kind") or "").strip().lower() == "multi"
                         or isinstance(pr.get("multi"), dict))
+            is_dual = (str(pr.get("kind") or "").strip().lower() == "dual"
+                       or isinstance(pr.get("dual"), dict))
             characters = []
             for i, c in enumerate(pr.get("characters", []) or [], 1):
                 if not isinstance(c, dict):
@@ -810,7 +812,7 @@ def load_base_config():
                     "enabled": _char_enabled(c),
                     "seed": str(c.get("seed") or "").strip(),
                 })
-            if not characters and not is_multi:
+            if not characters and not is_multi and not is_dual:
                 characters = [{"name": "人物1", "prompt": "", "negative": "", "count": 4, "enabled": True, "seed": ""}]
             # IMPORTANT: preserve project-level fields (kind/multi/anything else).
             # Rebuilding only {name, characters} silently downgraded multi projects and dropped enabled flags.
@@ -4378,6 +4380,7 @@ class MainWindow(QMainWindow):
             if hasattr(self, "btn_add_prompt"):
                 self.btn_add_prompt.setVisible(False)
                 self.btn_clear.setVisible(False)
+            self._ui_pidx = self.pidx
             return
         if 0 <= self.pidx < len(self.projects) and _is_dual_project(self.projects[self.pidx]):
             self.chars = []
@@ -4387,6 +4390,7 @@ class MainWindow(QMainWindow):
             if hasattr(self, "btn_add_prompt"):
                 self.btn_add_prompt.setVisible(False)
                 self.btn_clear.setVisible(False)
+            self._ui_pidx = self.pidx
             return
         self.chars = self.projects[self.pidx].get("characters", []) if 0 <= self.pidx < len(self.projects) else []
         if hasattr(self, "editor_stack"):
@@ -4398,6 +4402,7 @@ class MainWindow(QMainWindow):
             self.add_card_widget(i, p)
         if self.cards_layout.count() < len(self.cards) + 1:
             self.cards_layout.addStretch(1)
+        self._ui_pidx = self.pidx
 
     def add_card_widget(self, index, data):
         card = PromptCard(self, index, data)
@@ -4477,6 +4482,13 @@ class MainWindow(QMainWindow):
             self._save_multi_to_project()
             return
         if 0 <= self.pidx < len(self.projects) and _is_dual_project(self.projects[self.pidx]):
+            return
+        # CRITICAL: never write the currently displayed cards into a project
+        # they do not belong to. During a project switch pidx changes before
+        # load_char() rebuilds the cards; autosave (on_model_changed /
+        # save_config) may fire in between. Without this guard the old cards
+        # overwrite the newly selected project's prompts.
+        if getattr(self, "_ui_pidx", -1) != self.pidx:
             return
         self.chars = self.projects[self.pidx]["characters"]
         names = [str(self.chars[i].get("name") or "").strip() for i in range(len(self.chars))]
