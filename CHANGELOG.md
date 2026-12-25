@@ -17,7 +17,7 @@
 
 - 症状：5K + 4 LoRA 的 Krea 2 单图采样 27:32、VAE 约 3 分，总 30:59；旧 worker 固定等 1800s，在 30:00 误判“已停止”，ComfyUI 继续在 31 分钟把图跑完（图从 `ComfyUI\ComfyUI\output` 救回）。
 - 修复：新增 `image_wait_timeout(cfg)`；`GenerateWorker` / `DualWorker._run_graph`（图生图也走它）默认等待 **3600s**，可用 `配置.json` 的 `image_timeout_sec` 覆盖（600–14400）；未完成且非用户停止时日志改为 `[超时]`，不再误报 `[停止]`。
-- 新 exe 已构建到 `dist\批量生图.exe`（SHA256 `432ad7e9fbebe10cc328372eb471541af739061112debbba551bc3f822abb273`），**未覆盖正在运行的 exe**；旧 app 仍为 30 分钟逻辑。等当前任务结束/允许关 app 时替换并重开生效。
+- **部署（2026-12-26 00:01 已上线）**：确认无任务（C 8188 `0/0`、E 8189 未启动）后，关闭旧 app；旧 exe 与配置备份到 `06_备份与归档\替换APP前_20261226_0000\`（`批量生图_旧_28ffe4.exe`、`配置_替换前.json`）；把 `dist\批量生图.exe`（SHA256 `432ad7e9fbebe10cc328372eb471541af739061112debbba551bc3f822abb273`）覆盖到程序根目录，`配置.json` 显式写入 `image_timeout_sec: 3600`，随后重启 app（窗口“批量生图”，C 8188 保持空闲）。`createpicture` junction 指向的 exe 哈希已核对为同一 `432ad…`；旧版为 `28ffe4…`，之后单图等待上限按 60 分钟生效。
 - 说明：`createpicture` 是指向 `01_生图\批量生图工具` 的 junction，桌面快捷方式与 `01_生图` 是同一份 exe/配置，不是两套版本。
 
 ## 新增：独立“图生图 / 二采”（Krea 2 img2img）（2026-12-25 晚）
