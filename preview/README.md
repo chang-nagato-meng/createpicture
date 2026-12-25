@@ -19,6 +19,8 @@
 | `03-upscale-masked.png` | 超分 / 分类：批量超分页 |
 | `04-grok-palace.jpg` | 示例成图：Krea2 三件套 + Grok 宫殿（3440×1440，21:9，SFW；完整提示词见仓库 `Krea2三件套_Grok宫殿示例.md`） |
 | `img2img_icon.png` | 新增“图生图 / 二采（Krea 2 img2img）”按钮图标（紫粉双画框 + 金色星芒；非成图） |
+| `gpu_power_curve_5k_20261225.png` | 5K + 4 LoRA 的 GPU 功耗/利用率/显存/内存曲线（23:22–23:39；采样段 vs VAE 段；非成图） |
+| `gpu_telemetry_5k_20261225.csv` | 上述曲线的原始遥测数据（时间、功耗、利用率、显存、温度、内存、C 队列；不含提示词/私图） |
 
 说明：
 

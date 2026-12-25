@@ -1,5 +1,16 @@
 # 更新记录
 
+## 观测与排障：5K + 4 LoRA 功耗曲线、3 合 1 角色 LoRA 多人问题（2026-12-25 深夜）
+
+- 5K 4 LoRA（`COSMIC_PRINCES_KAGUYA...` 角色 0.90 + 极光 0.50 + 写实 0.35 + Z3Z4 0.25）实测：采样 **27:32**、VAE 约 3 分、总 **30:59**；`50_八千代×彩叶_002.png`（5160×2160，11.75MB）仍是 **3 人**（左八千代、中/右两彩叶）；第一张是左八千代 + 中/右两八千代；负向 `3girls` 在 CFG 1 下压不住 3 合 1 LoRA 的多人倾向。
+- 功耗遥测（23:22–23:39，采样 373 点 + VAE 92 点，`preview/gpu_telemetry_5k_20261225.csv` / `preview/gpu_power_curve_5k_20261225.png`）：
+  - 采样段：功耗均值 **49.5W**、中位 44.1W，**39.1% <40W、19.6% ≥70W**，64 个 ≥70W 峰 / 61 个 <40W 谷，峰距中位 **10 秒**；利用率几乎全程 100%；专用显存 **7.70–7.86GB/8GB**；可用内存 3.1–7.0GB；温度 66–82°C。
+  - VAE 段：功耗 9–22W、显存 <1GB、可用内存 0–10GB（CPU VAE 解码）；**`RAM=0` 发生在 VAE 段，不是采样段**。
+  - 结论：40↔80W 反复跳是 **lowvram 分块“算一块→搬一块”**；不是供电/温度/显存故障；`RAM=0` 不是采样慢的主因。采样慢主要来自 **4 LoRA**（较 3 LoRA 的 5K 23:42 慢约 16%）+ VAE 3 分钟；`417s/it` 只是 3/8 的瞬时值，整张均速 206.6s/it。
+  - 早前把 RAM 吃干当主因的说法不准确，本记录更正。
+- 3 合 1 LoRA 使用建议：先 4K 验 2 人；角色 LoRA 0.7–0.8；正向写死 `2girls, exactly two girls, one Yachiyo left, one Iroha right`；负向加 `3girls, two Irohas, twin Iroha, duplicate Iroha, extra Iroha, second Yachiyo, two Yachiyos, trio`。
+- 状态：4K 同图同 LoRA 对照遥测进行中；本轮 4K 数据完成后再补一条。
+
 ## 修复：单图等待上限 30 分钟 → 60 分钟，可配置（2026-12-25 深夜）
 
 - 症状：5K + 4 LoRA 的 Krea 2 单图采样 27:32、VAE 约 3 分，总 30:59；旧 worker 固定等 1800s，在 30:00 误判“已停止”，ComfyUI 继续在 31 分钟把图跑完（图从 `ComfyUI\ComfyUI\output` 救回）。
