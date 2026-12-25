@@ -9,7 +9,9 @@
   - 结论：40↔80W 反复跳是 **lowvram 分块“算一块→搬一块”**；不是供电/温度/显存故障；`RAM=0` 不是采样慢的主因。采样慢主要来自 **4 LoRA**（较 3 LoRA 的 5K 23:42 慢约 16%）+ VAE 3 分钟；`417s/it` 只是 3/8 的瞬时值，整张均速 206.6s/it。
   - 早前把 RAM 吃干当主因的说法不准确，本记录更正。
 - 3 合 1 LoRA 使用建议：先 4K 验 2 人；角色 LoRA 0.7–0.8；正向写死 `2girls, exactly two girls, one Yachiyo left, one Iroha right`；负向加 `3girls, two Irohas, twin Iroha, duplicate Iroha, extra Iroha, second Yachiyo, two Yachiyos, trio`。
-- 状态：4K 同图同 LoRA 对照遥测进行中；本轮 4K 数据完成后再补一条。
+- **4K 同图同 4 LoRA 对照（23:47:36–23:58:20）**：采样 **8:39**、VAE 2:02，输出 `50_八千代×彩叶_003.png`（3840×2160，8.69MB）；采样段功耗 **73.9–86.8W（均值 81.5W，100% ≥70W，0% <40W）**，无 <40W 谷；显存 **6.63–7.13GB**；可用内存 8.5–17.8GB；SM 2550–2580MHz、显存 8001MHz；温度 62–81°C。
+  - 结论：**4 个 LoRA 在 4K 下完全稳**，所以 40↔80W 蹦不是 4 LoRA、驱动、供电、RAM 单独造成；**5K 把显存顶到 7.7–7.86GB/8GB，触发 lowvram 分块搬运**，4K 留在 6.6–7.1GB 内所以稳。**4K 是这台 8GB 卡的稳定档；5K 只在接受 30 分钟+、且显存压力无法避免时用。**
+  - 对照图 `preview/gpu_power_curve_4k_vs_5k.png`；原始数据 `preview/gpu_telemetry_4k_20261225.csv`。5K 曲线覆盖采样中的 13m55s（完整采样 27:32，日志在采样前段开始）。
 
 ## 修复：单图等待上限 30 分钟 → 60 分钟，可配置（2026-12-25 深夜）
 
