@@ -79,6 +79,19 @@ def pick_job_seed(base_seed, job_index):
     return (base_seed + (job_index - 1)) % (SEED_MAX + 1)
 
 
+def image_wait_timeout(cfg):
+    """Max seconds to wait for one ComfyUI image (default 60 min).
+
+    5K + 4 LoRA + lowvram can exceed 30 min; override via config
+    `image_timeout_sec` (600..14400).
+    """
+    try:
+        v = int((cfg or {}).get("image_timeout_sec") or 3600)
+        return max(600, min(14400, v))
+    except (TypeError, ValueError):
+        return 3600
+
+
 def config_backup_dir():
     return os.path.join(os.path.dirname(os.path.abspath(CONFIG_PATH)), "配置备份")
 
@@ -2411,7 +2424,8 @@ class GenerateWorker(QThread):
             self.sig_step_eta.emit(-1.0, 0, 0)
             hist = None
             last_hist = 0.0
-            while time.time() - t0 < 1800:
+            timeout = image_wait_timeout(cfg)
+            while time.time() - t0 < timeout:
                 if self.stop.is_set():
                     break
                 if ws is not None:
@@ -2434,7 +2448,11 @@ class GenerateWorker(QThread):
                 self.sig_step_eta.emit(-3.0, 0, 0)
 
             if hist is None:
-                self.sig_log.emit("[停止] %s 人物%d 已中止" % (j["char"], j["pi"]))
+                if self.stop.is_set():
+                    self.sig_log.emit("[停止] %s 人物%d 已中止" % (j["char"], j["pi"]))
+                else:
+                    self.sig_log.emit("[超时] %s 人物%d 等待 %d 秒未完成（可调 image_timeout_sec）" % (
+                        j["char"], j["pi"], timeout))
                 completed = False
                 break
 
@@ -2591,7 +2609,8 @@ class DualWorker(GenerateWorker):
         self.sig_step_eta.emit(-1.0, 0, 0)
         hist = None
         last_hist = 0.0
-        while time.time() - t0 < 1800:
+        timeout = image_wait_timeout(self.cfg)
+        while time.time() - t0 < timeout:
             if self.stop.is_set():
                 break
             if ws is not None:
@@ -2617,7 +2636,7 @@ class DualWorker(GenerateWorker):
             if self.stop.is_set():
                 self.sig_log.emit("[停止] %s已中止" % stage_label)
             else:
-                self.sig_log.emit("[超时] %s 等待 1800 秒未完成" % stage_label)
+                self.sig_log.emit("[超时] %s 等待 %d 秒未完成（可调 image_timeout_sec）" % (stage_label, timeout))
             return pid, None
         self.sig_step_eta.emit(-3.0, 0, 0)
         if str((hist.get("status") or {}).get("status_str") or "").strip().lower() == "error":

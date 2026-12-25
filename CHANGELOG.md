@@ -1,5 +1,12 @@
 # 更新记录
 
+## 修复：单图等待上限 30 分钟 → 60 分钟，可配置（2026-12-25 深夜）
+
+- 症状：5K + 4 LoRA 的 Krea 2 单图采样 27:32、VAE 约 3 分，总 30:59；旧 worker 固定等 1800s，在 30:00 误判“已停止”，ComfyUI 继续在 31 分钟把图跑完（图从 `ComfyUI\ComfyUI\output` 救回）。
+- 修复：新增 `image_wait_timeout(cfg)`；`GenerateWorker` / `DualWorker._run_graph`（图生图也走它）默认等待 **3600s**，可用 `配置.json` 的 `image_timeout_sec` 覆盖（600–14400）；未完成且非用户停止时日志改为 `[超时]`，不再误报 `[停止]`。
+- 新 exe 已构建到 `dist\批量生图.exe`（SHA256 `432ad7e9fbebe10cc328372eb471541af739061112debbba551bc3f822abb273`），**未覆盖正在运行的 exe**；旧 app 仍为 30 分钟逻辑。等当前任务结束/允许关 app 时替换并重开生效。
+- 说明：`createpicture` 是指向 `01_生图\批量生图工具` 的 junction，桌面快捷方式与 `01_生图` 是同一份 exe/配置，不是两套版本。
+
 ## 新增：独立“图生图 / 二采”（Krea 2 img2img）（2026-12-25 晚）
 
 - 需求：把双采样里的“②二采（用首采图做 img2img）”拆成独立功能，方便拿任意已有图做 Krea 2 重绘/精修。
