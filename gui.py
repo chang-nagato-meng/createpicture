@@ -8,6 +8,7 @@
 """
 
 import copy
+import glob
 import json
 import os
 import random
@@ -21,13 +22,15 @@ import threading
 import time
 import uuid
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QMimeData, QLockFile, QPoint
-from PySide6.QtGui import QFont, QPixmap, QDesktopServices, QDrag, QIntValidator
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QMimeData, QLockFile, QPoint, QPointF, QSize
+from PySide6.QtGui import (QFont, QPixmap, QDesktopServices, QDrag, QIntValidator, QIcon, QPainter,
+                           QColor, QPen, QBrush, QLinearGradient, QImage, QPolygonF)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFrame, QGroupBox, QHBoxLayout, QFileDialog, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
+    QFormLayout,
 )
 
 if getattr(sys, "frozen", False):
@@ -1703,6 +1706,340 @@ class LoraDialog(QDialog):
         return {n: note.text().strip() for n, cb, sp, note, thumb in self.rows}
 
 
+def make_img2img_icon(size=64):
+    """Feature icon: two overlapping photo frames + a gold sparkle on a violet-pink tile."""
+    size = max(16, int(size or 64))
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    g = QLinearGradient(0, 0, size, size)
+    g.setColorAt(0.0, QColor("#6a4cff"))
+    g.setColorAt(0.55, QColor("#b44cff"))
+    g.setColorAt(1.0, QColor("#ff6fae"))
+    p.setPen(Qt.NoPen)
+    p.setBrush(QBrush(g))
+    p.drawRoundedRect(1, 1, size - 2, size - 2, size * 0.24, size * 0.24)
+    # back frame
+    p.save()
+    p.translate(size * 0.45, size * 0.47)
+    p.rotate(-14)
+    p.setPen(QPen(QColor("#ffffff"), max(1.0, size * 0.055)))
+    p.setBrush(QColor(255, 255, 255, 45))
+    p.drawRoundedRect(-size * 0.30, -size * 0.22, size * 0.46, size * 0.38, size * 0.08, size * 0.08)
+    p.restore()
+    # front frame
+    p.save()
+    p.translate(size * 0.57, size * 0.57)
+    p.rotate(8)
+    p.setPen(QPen(QColor("#ffffff"), max(1.0, size * 0.06)))
+    p.setBrush(QColor("#ffffff"))
+    p.drawRoundedRect(-size * 0.28, -size * 0.22, size * 0.48, size * 0.40, size * 0.09, size * 0.09)
+    ix, iy, iw, ih = -size * 0.23, -size * 0.17, size * 0.38, size * 0.29
+    p.setPen(Qt.NoPen)
+    ig = QLinearGradient(ix, iy, ix, iy + ih)
+    ig.setColorAt(0.0, QColor("#5c6cff"))
+    ig.setColorAt(0.55, QColor("#ff9ac7"))
+    ig.setColorAt(1.0, QColor("#ffd38a"))
+    p.setBrush(QBrush(ig))
+    p.drawRoundedRect(ix, iy, iw, ih, size * 0.05, size * 0.05)
+    p.setBrush(QColor("#fff7cf"))
+    p.drawEllipse(QPointF(ix + iw * 0.72, iy + ih * 0.30), size * 0.075, size * 0.075)
+    p.setBrush(QColor("#5b3f8f"))
+    p.drawPolygon(QPolygonF([
+        QPointF(ix, iy + ih), QPointF(ix + iw * 0.35, iy + ih * 0.45),
+        QPointF(ix + iw * 0.58, iy + ih * 0.75), QPointF(ix + iw * 0.78, iy + ih * 0.55),
+        QPointF(ix + iw, iy + ih)]))
+    p.restore()
+    # sparkle
+    cx, cy, r = size * 0.80, size * 0.20, size * 0.13
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#ffe36e"))
+    p.drawPolygon(QPolygonF([
+        QPointF(cx, cy - r), QPointF(cx + r * 0.26, cy - r * 0.26), QPointF(cx + r, cy),
+        QPointF(cx + r * 0.26, cy + r * 0.26), QPointF(cx, cy + r),
+        QPointF(cx - r * 0.26, cy + r * 0.26), QPointF(cx - r, cy),
+        QPointF(cx - r * 0.26, cy - r * 0.26)]))
+    p.end()
+    return QIcon(pm)
+
+
+class Img2ImgDialog(QDialog):
+    """Krea 2 图生图 / 二采：pick an existing image + prompt/denoise, run img2img via current project setup."""
+
+    def __init__(self, parent, cfg, defaults=None):
+        super().__init__(parent)
+        self.cfg = cfg or {}
+        self.defaults = copy.deepcopy(defaults or {})
+        self.result_data = None
+        self._src_size = None
+        self.setWindowTitle("图生图 / 二采 · Krea 2")
+        self.setWindowIcon(make_img2img_icon(48))
+        self.setMinimumWidth(780)
+        self.setAcceptDrops(True)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+        head = QLabel(
+            "<b>图生图 / 二采（img2img）</b>　<span style='color:#666'>Krea 2 把已有图当底图重绘精修</span><br>"
+            "<span style='color:#666'>不新建项目；沿用当前项目的提示词与 Krea 2 LoRA，结果直接写进 出图 目录。</span>")
+        head.setWordWrap(True)
+        root.addWidget(head)
+
+        src_row = QHBoxLayout()
+        src_row.addWidget(QLabel("原图："))
+        self.ed_source = QLineEdit(str(self.defaults.get("source") or ""))
+        self.ed_source.setPlaceholderText("选择或拖入一张已有图片（PNG / JPG / WebP）")
+        src_row.addWidget(self.ed_source, 1)
+        self.btn_pick = QPushButton("选择图片…")
+        self.btn_pick.clicked.connect(self.pick_source)
+        src_row.addWidget(self.btn_pick)
+        root.addLayout(src_row)
+
+        prev_row = QHBoxLayout()
+        self.lbl_preview = QLabel("未选择原图\n\n可以把图片直接拖进这个窗口")
+        self.lbl_preview.setAlignment(Qt.AlignCenter)
+        self.lbl_preview.setFixedSize(340, 210)
+        self.lbl_preview.setStyleSheet(
+            "QLabel { border:1px solid #c9c9d6; border-radius:8px; background:#fafafa; color:#888; }")
+        prev_row.addWidget(self.lbl_preview)
+        right = QVBoxLayout()
+        self.lbl_src_info = QLabel("原图尺寸：—")
+        self.lbl_src_info.setStyleSheet("color:#555;")
+        right.addWidget(self.lbl_src_info)
+        self.lbl_lora = QLabel("")
+        self.lbl_lora.setWordWrap(True)
+        self.lbl_lora.setStyleSheet("color:#555;")
+        right.addWidget(self.lbl_lora)
+        right.addWidget(QLabel("默认 denoise 0.30；越大改得越多、越容易丢原图细节。"))
+        right.addStretch(1)
+        prev_row.addLayout(right, 1)
+        root.addLayout(prev_row)
+
+        self.ed_prompt = QPlainTextEdit()
+        self.ed_prompt.setPlainText(str(self.defaults.get("prompt") or ""))
+        self.ed_prompt.setPlaceholderText("正面提示词（默认取当前项目；可改）")
+        self.ed_prompt.setFixedHeight(92)
+        self.ed_neg = QPlainTextEdit()
+        self.ed_neg.setPlainText(str(self.defaults.get("negative") or ""))
+        self.ed_neg.setPlaceholderText("负向提示词（默认取当前项目；可改）")
+        self.ed_neg.setFixedHeight(62)
+        root.addWidget(QLabel("正面提示词："))
+        root.addWidget(self.ed_prompt)
+        root.addWidget(QLabel("负向提示词："))
+        root.addWidget(self.ed_neg)
+
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.combo_prof = QComboBox()
+        for pi, pname in self.defaults.get("profiles") or []:
+            self.combo_prof.addItem(str(pname), int(pi))
+        try:
+            di = self.combo_prof.findData(int(self.defaults.get("profile", 0)))
+            if di >= 0:
+                self.combo_prof.setCurrentIndex(di)
+        except Exception:
+            pass
+        self.combo_prof.setToolTip("二采固定走 Krea 2 环境（官方 13G 或 Cat Tower）")
+        form.addRow("Krea 2 环境：", self.combo_prof)
+
+        row_d = QHBoxLayout()
+        self.sp_denoise = QDoubleSpinBox()
+        self.sp_denoise.setRange(0.05, 1.0)
+        self.sp_denoise.setSingleStep(0.05)
+        self.sp_denoise.setDecimals(2)
+        self.sp_denoise.setValue(float(self.defaults.get("denoise", 0.30) or 0.30))
+        self.sp_denoise.setFixedWidth(80)
+        row_d.addWidget(self.sp_denoise)
+        row_d.addWidget(QLabel("重绘幅度；0.25–0.40 常用"))
+        row_d.addSpacing(18)
+        row_d.addWidget(QLabel("张数："))
+        self.sp_count = QSpinBox()
+        self.sp_count.setRange(1, 20)
+        self.sp_count.setValue(int(self.defaults.get("count", 1) or 1))
+        self.sp_count.setFixedWidth(64)
+        row_d.addWidget(self.sp_count)
+        row_d.addSpacing(18)
+        row_d.addWidget(QLabel("种子："))
+        self.ed_seed = QLineEdit(str(self.defaults.get("seed") or ""))
+        self.ed_seed.setPlaceholderText("留空随机")
+        self.ed_seed.setFixedWidth(150)
+        row_d.addWidget(self.ed_seed)
+        row_d.addStretch(1)
+        form.addRow("denoise：", row_d)
+
+        row_s = QHBoxLayout()
+        self.chk_follow = QCheckBox("跟随原图尺寸")
+        self.chk_follow.setChecked(True)
+        self.chk_follow.setToolTip("勾选：按原图宽高做二采；取消后手动指定宽高")
+        row_s.addWidget(self.chk_follow)
+        self.sp_w = QSpinBox()
+        self.sp_w.setRange(64, 8192)
+        self.sp_w.setSingleStep(64)
+        self.sp_w.setValue(int(self.defaults.get("width", 1024) or 1024))
+        self.sp_w.setFixedWidth(84)
+        row_s.addWidget(self.sp_w)
+        row_s.addWidget(QLabel("×"))
+        self.sp_h = QSpinBox()
+        self.sp_h.setRange(64, 8192)
+        self.sp_h.setSingleStep(64)
+        self.sp_h.setValue(int(self.defaults.get("height", 1024) or 1024))
+        self.sp_h.setFixedWidth(84)
+        row_s.addWidget(self.sp_h)
+        row_s.addWidget(QLabel("px"))
+        row_s.addStretch(1)
+        form.addRow("输出尺寸：", row_s)
+        self.chk_follow.toggled.connect(self._on_follow_toggled)
+        self._on_follow_toggled(True)
+        root.addLayout(form)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        self.btn_cancel = QPushButton("取消")
+        self.btn_cancel.clicked.connect(self.reject)
+        btns.addWidget(self.btn_cancel)
+        self.btn_go = QPushButton("开始二采")
+        self.btn_go.setObjectName("primary")
+        self.btn_go.setIcon(make_img2img_icon(20))
+        self.btn_go.clicked.connect(self.accept)
+        btns.addWidget(self.btn_go)
+        root.addLayout(btns)
+
+        self._refresh_lora_label()
+        src0 = str(self.defaults.get("source") or "").strip()
+        if src0:
+            self._set_source(src0, quiet=True)
+
+    @staticmethod
+    def _read_size(path):
+        try:
+            im = QImage(str(path))
+            if not im.isNull():
+                return int(im.width()), int(im.height())
+        except Exception:
+            pass
+        return None
+
+    def _refresh_lora_label(self):
+        loras = self.defaults.get("loras") or []
+        if loras:
+            txt = "、".join("%s ×%.2f" % (str(l.get("name") or ""), float(l.get("strength", 0.8) or 0.8))
+                           for l in loras[:8])
+            if len(loras) > 8:
+                txt += " 等 %d 个" % len(loras)
+        else:
+            txt = "无（当前项目没有 Krea 2 LoRA）"
+        self.lbl_lora.setText("LoRA（沿用当前项目）：" + txt)
+
+    def _on_follow_toggled(self, checked):
+        self.sp_w.setEnabled(not checked)
+        self.sp_h.setEnabled(not checked)
+        if checked and self._src_size:
+            self.sp_w.setValue(max(64, min(8192, int(self._src_size[0]))))
+            self.sp_h.setValue(max(64, min(8192, int(self._src_size[1]))))
+
+    def _set_source(self, path, quiet=False):
+        path = str(path or "").strip().strip('"')
+        if not path or not os.path.isfile(path):
+            if not quiet:
+                QMessageBox.warning(self, "图生图", "找不到这张图片：\n%s" % path)
+            return
+        self.ed_source.setText(path)
+        self._src_size = self._read_size(path)
+        pm = QPixmap(path)
+        if not pm.isNull():
+            self.lbl_preview.setPixmap(pm.scaled(330, 200, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        else:
+            self.lbl_preview.setText("无法预览这张图片")
+        if self._src_size:
+            self.lbl_src_info.setText("原图尺寸：%d × %d px" % self._src_size)
+            if self.chk_follow.isChecked():
+                self.sp_w.setValue(max(64, min(8192, self._src_size[0])))
+                self.sp_h.setValue(max(64, min(8192, self._src_size[1])))
+        else:
+            self.lbl_src_info.setText("原图尺寸：未知（仍可尝试生成）")
+
+    def pick_source(self):
+        start = str(self.defaults.get("out_dir") or self.ed_source.text() or "")
+        if start and os.path.isfile(start):
+            start = os.path.dirname(start)
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择要做二采的原图", start,
+            "图片 (*.png *.jpg *.jpeg *.webp *.bmp);;所有文件 (*.*)")
+        if path:
+            self._set_source(path)
+
+    def dragEnterEvent(self, event):
+        try:
+            if event.mimeData().hasUrls():
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+        except Exception:
+            event.ignore()
+
+    def dropEvent(self, event):
+        try:
+            for u in event.mimeData().urls():
+                p = u.toLocalFile()
+                if p and os.path.isfile(p):
+                    self._set_source(p)
+                    event.acceptProposedAction()
+                    return
+        except Exception:
+            pass
+        event.ignore()
+
+    def accept(self):
+        src = self.ed_source.text().strip().strip('"')
+        if not src or not os.path.isfile(src):
+            QMessageBox.warning(self, "图生图", "请先选择一张存在的原图。")
+            return
+        sz = self._src_size or self._read_size(src)
+        if self.chk_follow.isChecked():
+            if not sz:
+                QMessageBox.warning(self, "图生图", "读不到原图尺寸，请取消“跟随原图尺寸”后手动填写宽高。")
+                return
+            w, h = sz
+        else:
+            w, h = int(self.sp_w.value()), int(self.sp_h.value())
+        w = max(64, min(8192, int(w)))
+        h = max(64, min(8192, int(h)))
+        seed_text = self.ed_seed.text().strip()
+        seed_base = parse_seed_input(seed_text)
+        if seed_text and seed_base is None:
+            QMessageBox.warning(self, "种子", "种子必须是 0–2147483647 的整数；留空随机。")
+            return
+        loras = []
+        for l in self.defaults.get("loras") or []:
+            if not isinstance(l, dict):
+                continue
+            nm = str(l.get("name") or "").strip()
+            if not nm:
+                continue
+            try:
+                st = float(l.get("strength", 0.8))
+            except (TypeError, ValueError):
+                st = 0.8
+            loras.append({"name": nm, "strength": st, "note": str(l.get("note") or "")})
+        self.result_data = {
+            "source": src,
+            "prompt": self.ed_prompt.toPlainText().strip(),
+            "negative": self.ed_neg.toPlainText().strip(),
+            "denoise": float(self.sp_denoise.value()),
+            "count": int(self.sp_count.value()),
+            "seed": seed_text,
+            "profile": int(self.combo_prof.currentData() if self.combo_prof.currentData() is not None else 0),
+            "profile_name": str(self.combo_prof.currentText() or ""),
+            "loras": loras,
+            "width": w,
+            "height": h,
+            "follow_source": bool(self.chk_follow.isChecked()),
+        }
+        super().accept()
+
+
 class DualDialog(QDialog):
     """General two-stage sampler: each stage has its own model, prompt, LoRA,
     resolution, steps/CFG and denoise. Stage 2 uses stage 1's image as img2img."""
@@ -2427,6 +2764,128 @@ class DualWorker(GenerateWorker):
         self.sig_done.emit(completed, new_files)
 
 
+class Img2ImgWorker(DualWorker):
+    """Standalone Krea 2 img2img / 二采 worker.
+
+    One source image is uploaded to the Krea 2 ComfyUI and refined for
+    `count` seeds. Results go straight to the output dir with sidecars
+    tagged source=img2img; no project progress/state is touched.
+    """
+
+    def run(self):
+        cfg = self.cfg
+        new_files = []
+        completed = True
+        project_no = int(cfg.get("project", 0)) + 1
+        seq_map = {}
+        upload_cache = {}
+        try:
+            for idx, j in enumerate(self.jobs, 1):
+                if self.stop.is_set():
+                    completed = False
+                    break
+                seed = j.get("seed")
+                if seed is None:
+                    seed = pick_job_seed(None, idx)
+                seed = int(seed)
+                server = str(j.get("server") or cfg.get("server") or "").rstrip("/")
+                charname = j.get("charname") or "二采"
+                t0 = time.time()
+                try:
+                    src = str(j.get("source") or "")
+                    if not src or not os.path.isfile(src):
+                        self.sig_log.emit("[错误] 原图不存在：%s" % src)
+                        completed = False
+                        break
+                    if src not in upload_cache:
+                        upload_cache[src] = auto_gen.upload_image(server, src)
+                    uploaded = upload_cache[src]
+                    prefix = "%s_%02d" % (j.get("prefix") or "i2i", int(j.get("k") or 1))
+                    graph = auto_gen.build_graph(j["graph_cfg"], j["prompt"], j["negative"], seed,
+                                                 prefix, init_image=uploaded)
+                    self.sig_log.emit("[图生图 %d/%d] Krea 2 二采 %s × %s, denoise=%.2f, LoRA %d个..." % (
+                        idx, len(self.jobs), j.get("profile_name") or "Krea 2",
+                        "%dx%d" % (int(j["graph_cfg"].get("width", 0)), int(j["graph_cfg"].get("height", 0))),
+                        float(j.get("denoise", 0.30)), len(j.get("loras") or [])))
+                    pid, hist = self._run_graph(server, graph, "图生图")
+                    if hist is None:
+                        completed = False
+                        break
+                    img = self._first_image(hist)
+                    if not img:
+                        self.sig_log.emit("[错误] 图生图没有返回图片")
+                        completed = False
+                        break
+                    data = auto_gen.fetch_image_bytes(
+                        server, img.get("filename"), img.get("subfolder", ""), img.get("type", "output"))
+                    sk = (j.get("pi", 1), charname)
+                    seq = seq_map.get(sk, 1)
+                    os.makedirs(self.target_out, exist_ok=True)
+                    dst, seq = alloc_output_path(self.target_out, project_no, charname, seq)
+                    with open(dst, "wb") as f:
+                        f.write(data)
+                    seq_map[sk] = seq
+                    final_names = [os.path.basename(dst)]
+                    new_files.append(dst)
+                    # sidecar + gallery index; failures must not block the image
+                    try:
+                        job_meta = {"char": j.get("char", ""), "pi": j.get("pi", 1),
+                                    "k": j.get("k", 1), "count": j.get("count", 1),
+                                    "charname": charname, "prompt": j["prompt"],
+                                    "negative": j["negative"], "loras": j.get("loras") or []}
+                        meta = image_meta.build_run_meta(
+                            j["graph_cfg"], job_meta, seed, pid, dst,
+                            profile_name=j.get("profile_name"))
+                        meta["params"]["denoise"] = float(j.get("denoise", 0.30))
+                        meta["source"] = "img2img"
+                        meta["img2img"] = {
+                            "source_image": src,
+                            "source_name": os.path.basename(src),
+                            "denoise": float(j.get("denoise", 0.30)),
+                            "profile": j.get("profile_name"),
+                            "prompt": j["prompt"], "negative": j["negative"],
+                            "loras": j.get("loras") or [],
+                            "width": int(j["graph_cfg"].get("width", 0)),
+                            "height": int(j["graph_cfg"].get("height", 0)),
+                            "steps": int(j["graph_cfg"].get("steps", 0)),
+                            "cfg": float(j["graph_cfg"].get("cfg", 1.0)),
+                            "prompt_id": str(pid or ""),
+                        }
+                        image_meta.write_sidecar(dst, meta)
+                        try:
+                            image_library.upsert_generated(dst, IMAGE_DB_PATH)
+                        except Exception as e:
+                            self.sig_log.emit("[索引] %s" % e)
+                    except Exception as e:
+                        self.sig_log.emit("[元数据] %s" % e)
+                    try:
+                        add_stat_record({"time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                         "date": time.strftime("%Y-%m-%d"),
+                                         "seconds": round(time.time() - t0, 2),
+                                         "project": j.get("char", "图生图"), "char": 1,
+                                         "k": j.get("k", 1)})
+                    except Exception:
+                        pass
+                    dur = time.time() - t0
+                    self.sig_job_seconds.emit(dur)
+                    self.sig_progress.emit(idx, len(self.jobs))
+                    self.sig_log.emit("[%d/%d] 图生图 第%d/%d张  %.1fs  %s" % (
+                        idx, len(self.jobs), j.get("k", 1), j.get("count", 1),
+                        dur, ", ".join(final_names)))
+                except Exception as e:
+                    self.sig_log.emit("[图生图异常] %s" % e)
+                    completed = False
+                    break
+        finally:
+            for ws, _cid in self._ws_map.values():
+                try:
+                    if ws is not None:
+                        ws.close()
+                except Exception:
+                    pass
+        self.sig_done.emit(completed, new_files)
+
+
 class ProjectRolesPanel(QWidget):
     """Right-hand panel: per-project character enable/count editing (embedded, shown on project click)."""
 
@@ -2999,6 +3458,14 @@ class MainWindow(QMainWindow):
         self.btn_add_dual.setToolTip("新建双采样项目：①首采 → ②二采；两阶段可各自选模型、prompt、LoRA、分辨率、denoise（默认 WAI→Krea2）")
         self.btn_add_dual.clicked.connect(self.add_dual_project)
         top.addWidget(self.btn_add_dual)
+        self.btn_add_img2img = QPushButton("图生图")
+        self.btn_add_img2img.setIcon(make_img2img_icon(20))
+        self.btn_add_img2img.setIconSize(QSize(20, 20))
+        self.btn_add_img2img.setToolTip(
+            "Krea 2 图生图 / 二采（img2img）：选一张已有图片精修，沿用当前项目提示词与 Krea 2 LoRA；"
+            "不新建项目、不进项目队列，结果直接进 出图 目录。")
+        self.btn_add_img2img.clicked.connect(self.open_img2img_dialog)
+        top.addWidget(self.btn_add_img2img)
         self.btn_del_project = QPushButton("－项目")
         self.btn_del_project.clicked.connect(self.remove_char)
         top.addWidget(self.btn_del_project)
@@ -5331,6 +5798,7 @@ class MainWindow(QMainWindow):
         self.btn_add_project.setEnabled(False)
         self.btn_add_multi.setEnabled(False)
         self.btn_add_dual.setEnabled(False)
+        self.btn_add_img2img.setEnabled(False)
         self.btn_del_project.setEnabled(False)
         self.append_log("—— 项目队列开始：%d 个项目%s ——" % (
             len(valid), ("；跳过空项目：" + "、".join(skipped)) if skipped else ""))
@@ -5416,6 +5884,7 @@ class MainWindow(QMainWindow):
         self.btn_add_project.setEnabled(True)
         self.btn_add_multi.setEnabled(True)
         self.btn_add_dual.setEnabled(True)
+        self.btn_add_img2img.setEnabled(True)
         self.btn_del_project.setEnabled(True)
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
@@ -5480,6 +5949,261 @@ class MainWindow(QMainWindow):
             pr["steps"] = int(cfg["steps"])
             pr["cfg"] = float(cfg["cfg"])
         return cfg
+
+    def _img2img_defaults(self):
+        """Default prompt/LoRA/source for the standalone Krea2 img2img dialog."""
+        out = {"source": "", "prompt": "", "negative": "", "loras": [], "profiles": [],
+               "profile": 0, "width": 1024, "height": 1024, "denoise": 0.30,
+               "count": 1, "seed": "", "project_name": "", "out_dir": ""}
+        try:
+            self._store_current_project_lora()
+            cfg = self.collect_config()
+            profs = cfg.get("profiles") or []
+            proj = cfg["projects"][int(cfg.get("project", 0))]
+            pname = str(proj.get("name") or "")
+            out["project_name"] = pname
+            krea_opts = [(i, str(p.get("name") or "")) for i, p in enumerate(profs)
+                         if profile_engine(p) == "krea2"]
+            out["profiles"] = krea_opts
+            if not krea_opts:
+                return out
+            cur_pi = max(0, min(int(cfg.get("profile", 0)), max(0, len(profs) - 1)))
+            cur_prof = profs[cur_pi] if profs else {}
+            krea_i = cur_pi if profile_engine(cur_prof) == "krea2" else krea_opts[0][0]
+            out["profile"] = int(krea_i)
+            kprof = profs[krea_i]
+            prompt, negative, loras = "", "", []
+            if _is_dual_project(proj):
+                d = _dual_config(proj)
+                s1 = d.get("stage1") or {}
+                s2 = d.get("stage2") or {}
+                prompt = str(s2.get("prompt") or s1.get("prompt") or "")
+                negative = str(s2.get("negative") or s1.get("negative") or "")
+                loras = copy.deepcopy(s2.get("loras") or s1.get("loras") or [])
+            else:
+                chars = [c for c in (proj.get("characters") or []) if isinstance(c, dict)]
+                pick = None
+                for c in chars:
+                    if c.get("enabled", True) and str(c.get("prompt") or "").strip():
+                        pick = c
+                        break
+                if pick is None and chars:
+                    pick = chars[0]
+                if pick:
+                    prompt = str(pick.get("prompt") or "")
+                    negative = str(pick.get("negative") or "")
+                try:
+                    if profile_engine(cur_prof) == "krea2" and pname:
+                        defaults = ensure_single_default_loras(cur_prof)
+                        normal = (cur_prof.get("project_loras") or {}).get(pname, [])
+                        loras = merge_single_loras(defaults, normal)
+                    else:
+                        loras = _dual_default_loras(kprof, pname)
+                except Exception:
+                    loras = _dual_default_loras(kprof, pname)
+            loras = filter_lora_entries(loras, kprof)
+            try:
+                avail = set(available_loras(kprof))
+                loras = [l for l in loras if str(l.get("name") or "") in avail]
+            except Exception:
+                pass
+            out["prompt"] = prompt
+            out["negative"] = negative
+            out["loras"] = copy.deepcopy(loras)
+            out["width"] = max(64, min(8192, int(cfg.get("width", 1024) or 1024)))
+            out["height"] = max(64, min(8192, int(cfg.get("height", 1024) or 1024)))
+            comfy_out, target_out = effective_paths(cfg)
+            out["out_dir"] = target_out
+            # default source: newest image in the output dir, so “二采上一张” is one click
+            try:
+                imgs = []
+                for fn in os.listdir(target_out):
+                    if fn.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")):
+                        p = os.path.join(target_out, fn)
+                        if os.path.isfile(p):
+                            imgs.append((os.path.getmtime(p), p))
+                if imgs:
+                    out["source"] = sorted(imgs)[-1][1]
+            except Exception:
+                pass
+        except Exception as e:
+            try:
+                self.append_log("[图生图] 读取当前项目设置失败：%s" % e)
+            except Exception:
+                pass
+        return out
+
+    def open_img2img_dialog(self):
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(self, "图生图", "当前正在生成，先等它结束或停止后再开图生图。")
+            return
+        try:
+            defaults = self._img2img_defaults()
+            if not defaults.get("profiles"):
+                QMessageBox.warning(self, "图生图", "当前配置里没有 Krea 2 环境，无法做 Krea 2 二采。")
+                return
+            dlg = Img2ImgDialog(self, self.cfg, defaults)
+            if dlg.exec() != QDialog.Accepted or not dlg.result_data:
+                return
+            self.start_img2img_run(dlg.result_data)
+        except Exception as e:
+            QMessageBox.warning(self, "图生图", "打开图生图失败：%s" % e)
+
+    def start_img2img_run(self, params):
+        """Run standalone Krea2 img2img / 二采 for one source image."""
+        if not isinstance(params, dict):
+            return False
+        try:
+            self._store_current_project_lora()
+            cfg = self.collect_config()
+            proj = cfg["projects"][int(cfg.get("project", 0))]
+            pname = str(proj.get("name") or "图生图")
+            profs = cfg.get("profiles") or []
+            pi = int(params.get("profile", cfg.get("profile", 0)))
+            if not (0 <= pi < len(profs)):
+                QMessageBox.warning(self, "图生图", "Krea 2 环境无效，请重新选择。")
+                return False
+            prof = profs[pi]
+            if profile_engine(prof) != "krea2":
+                QMessageBox.warning(self, "图生图", "图生图/二采只能使用 Krea 2 环境，请重新选择。")
+                return False
+            source = str(params.get("source") or "").strip()
+            if not source or not os.path.isfile(source):
+                QMessageBox.warning(self, "图生图", "原图不存在：\n%s" % source)
+                return False
+            prompt = str(params.get("prompt") or "").strip()
+            negative = str(params.get("negative") or "").strip()
+            try:
+                denoise = max(0.0, min(1.0, float(params.get("denoise", 0.30))))
+            except (TypeError, ValueError):
+                denoise = 0.30
+            w = max(64, min(8192, int(params.get("width", 1024) or 1024)))
+            h = max(64, min(8192, int(params.get("height", 1024) or 1024)))
+            cnt = max(1, min(20, int(params.get("count", 1) or 1)))
+            seed_text = str(params.get("seed") or "").strip()
+            seed_base = parse_seed_input(seed_text)
+            if seed_text and seed_base is None:
+                QMessageBox.warning(self, "种子", "种子必须是 0–2147483647 的整数；留空随机。")
+                return False
+
+            # Krea 2 graph config: same engine wiring as dual stage 2.
+            scfg = copy.deepcopy(cfg)
+            scfg["profile"] = pi
+            scfg["server"] = prof.get("server", cfg.get("server", ""))
+            scfg["engine"] = "krea2"
+            scfg["krea_unet"] = str(prof.get("krea_unet") or prof.get("checkpoint") or "krea2_turbo_fp8.safetensors").strip()
+            scfg["krea_clip"] = str(prof.get("krea_clip") or "qwen3vl_4b_fp8_scaled.safetensors").strip()
+            scfg["krea_vae"] = str(prof.get("krea_vae") or "qwen_image_vae.safetensors").strip()
+            scfg["krea_sampler"] = str(prof.get("krea_sampler") or "euler").strip() or "euler"
+            scfg["krea_scheduler"] = str(prof.get("krea_scheduler") or "simple").strip() or "simple"
+            scfg["sampler_name"] = scfg["krea_sampler"]
+            scfg["scheduler"] = scfg["krea_scheduler"]
+            scfg["checkpoint"] = str(prof.get("checkpoint") or scfg["krea_unet"])
+            scfg["width"] = w
+            scfg["height"] = h
+            try:
+                scfg["steps"] = max(1, min(150, int(prof.get("ui_steps") or 8)))
+            except (TypeError, ValueError):
+                scfg["steps"] = 8
+            try:
+                scfg["cfg"] = max(0.5, min(20.0, float(prof.get("ui_cfg") or 1.0)))
+            except (TypeError, ValueError):
+                scfg["cfg"] = 1.0
+            scfg["denoise"] = denoise
+            loras = []
+            for l in filter_lora_entries(params.get("loras") or [], prof):
+                nm = str(l.get("name") or "").strip()
+                if not nm:
+                    continue
+                try:
+                    st = float(l.get("strength", 0.8))
+                except (TypeError, ValueError):
+                    st = 0.8
+                loras.append({"name": nm, "strength": st, "note": str(l.get("note") or "")})
+            if loras:
+                try:
+                    avail = set(available_loras(prof))
+                except Exception:
+                    avail = set()
+                miss = [x["name"] for x in loras if x["name"] not in avail]
+                if miss:
+                    self.append_log("[警告] Krea 2 环境找不到 LoRA，已跳过：%s" % ", ".join(miss))
+                    loras = [x for x in loras if x["name"] not in miss]
+            scfg["loras"] = loras
+
+            if not self.ensure_comfyui(scfg, prof):
+                QMessageBox.warning(self, "连不上 ComfyUI",
+                                    "Krea 2（C盘 8188）连不上或启动失败；请检查启动脚本/端口。")
+                return False
+            # Avoid two model families fighting for the 8GB GPU (e.g. WAI on E:8189).
+            target_server = str(scfg.get("server") or "").rstrip("/")
+            for p in profs:
+                srv = str(p.get("server") or "").rstrip("/")
+                if srv and srv != target_server:
+                    try:
+                        auto_gen.free_server(srv)
+                    except Exception:
+                        pass
+
+            comfy_out, target_out = effective_paths(cfg)
+            try:
+                os.makedirs(target_out, exist_ok=True)
+            except Exception:
+                pass
+            stem = auto_gen.safe_name(os.path.splitext(os.path.basename(source))[0]) or "img"
+            charname = ("二采_" + stem)[:32]
+            prefix = "i2i_" + auto_gen.safe_name(pname)
+            jobs = []
+            for k in range(1, cnt + 1):
+                jseed = pick_job_seed(seed_base, k)
+                jobs.append({
+                    "key": "img2img|%s|%s|%d" % (source, seed_base if seed_base is not None else "", k),
+                    "char": pname, "pi": 1, "k": k, "count": cnt,
+                    "charname": charname, "prefix": prefix, "source": source,
+                    "prompt": prompt, "negative": negative, "loras": loras,
+                    "profile_name": str(prof.get("name") or "Krea 2"),
+                    "server": scfg["server"], "graph_cfg": scfg,
+                    "denoise": denoise, "seed": jseed,
+                })
+
+            state = {"done": {}}
+            self._run_mode = "img2img"
+            self._run_profile = "图生图"
+            self._run_project = pname
+            self._force_clear = None
+            self.stop_event = threading.Event()
+            self.btn_start.setEnabled(False)
+            self.btn_stop.setEnabled(True)
+            self.btn_force_stop.setEnabled(True)
+            self.btn_queue_start.setEnabled(False)
+            self.btn_queue_after.setEnabled(not bool(getattr(self, "queue_running", False)))
+            self.btn_add_project.setEnabled(False)
+            self.btn_add_multi.setEnabled(False)
+            self.btn_add_dual.setEnabled(False)
+            self.btn_add_img2img.setEnabled(False)
+            self.btn_del_project.setEnabled(False)
+            self.progress.setRange(0, len(jobs))
+            self.progress.setValue(0)
+            self.lbl_status.setText("生成中 0/%d" % len(jobs))
+            self.append_log("—— 开始：图生图 / 二采（Krea 2 img2img）× %d 张 ——" % len(jobs))
+            self.append_log("原图：%s" % source)
+            self.append_log("Krea 2：%s | %d×%d | %d步 / CFG %.2f | denoise %.2f | LoRA %d个" % (
+                prof.get("name", ""), w, h, scfg["steps"], scfg["cfg"], denoise, len(loras)))
+            if prompt:
+                self.append_log("提示词：%s" % prompt[:160].replace("\n", " "))
+            self.append_log("出图目录：%s（不新建项目，不进项目队列）" % target_out)
+            self.worker = Img2ImgWorker(cfg, state, jobs, self.stop_event, comfy_out, target_out)
+            self.worker.sig_log.connect(self.append_log)
+            self.worker.sig_job_seconds.connect(self._on_job_seconds)
+            self.worker.sig_step_eta.connect(self._on_step_eta)
+            self.worker.sig_progress.connect(self.on_progress)
+            self.worker.sig_done.connect(self.on_generated)
+            self._reset_run_eta(len(jobs))
+            self.worker.start()
+            return True
+        except Exception as e:
+            QMessageBox.warning(self, "图生图", "启动图生图失败：%s" % e)
+            return False
 
     def start_dual_run(self):
         """Run a dual-sampling project: stage1 t2i -> stage2 img2img, each with own profile."""
@@ -5635,6 +6359,7 @@ class MainWindow(QMainWindow):
         self.btn_add_project.setEnabled(False)
         self.btn_add_multi.setEnabled(False)
         self.btn_add_dual.setEnabled(False)
+        self.btn_add_img2img.setEnabled(False)
         self.btn_del_project.setEnabled(False)
         self.progress.setRange(0, len(jobs))
         self.progress.setValue(0)
@@ -5896,6 +6621,7 @@ class MainWindow(QMainWindow):
         self.btn_add_project.setEnabled(False)
         self.btn_add_multi.setEnabled(False)
         self.btn_add_dual.setEnabled(False)
+        self.btn_add_img2img.setEnabled(False)
         self.btn_del_project.setEnabled(False)
         self.progress.setRange(0, len(jobs))
         self.progress.setValue(0)
@@ -6084,7 +6810,9 @@ class MainWindow(QMainWindow):
             self.btn_add_project.setEnabled(True)
             self.btn_add_multi.setEnabled(True)
             self.btn_add_dual.setEnabled(True)
+            self.btn_add_img2img.setEnabled(True)
             self.btn_del_project.setEnabled(True)
+            self._run_mode = ""
             if getattr(self, "_queue_after_current", False):
                 if completed and not force_clear:
                     self._queue_after_current = False
@@ -6146,7 +6874,10 @@ class MainWindow(QMainWindow):
             self.btn_queue_stop.setEnabled(False)
             self.btn_queue_start.setEnabled(False)
             self.append_log("项目队列停止中（当前项目任务中断，完成后恢复按钮）...")
-        self._force_clear = (getattr(self, "_run_profile", ""), getattr(self, "_run_project", ""))
+        if getattr(self, "_run_mode", "") == "img2img":
+            self._force_clear = None
+        else:
+            self._force_clear = (getattr(self, "_run_profile", ""), getattr(self, "_run_project", ""))
         self.stop_event.set()
         self.append_log("彻底停止：中断当前任务、清空队列；完成后清除本项目断点...")
         server = getattr(self, "_server", self.cfg["server"]).rstrip("/")

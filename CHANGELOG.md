@@ -1,5 +1,16 @@
 # 更新记录
 
+## 新增：独立“图生图 / 二采”（Krea 2 img2img）（2026-12-25 晚）
+
+- 需求：把双采样里的“②二采（用首采图做 img2img）”拆成独立功能，方便拿任意已有图做 Krea 2 重绘/精修。
+- 入口：顶部新增 **图生图** 按钮，图标为程序化绘制的“紫粉双画框 + 金色星芒”（`make_img2img_icon`；预览 `preview/img2img_icon.png`）；对话框同步使用该图标。
+- 对话框 `Img2ImgDialog`：原图默认取“出图”最新一张（可拖入/选择）、预览+尺寸；正面/负向提示词默认当前项目可改；Krea 2 环境（官方 13G / Cat Tower）、denoise（默认 0.30）、张数、种子；输出尺寸默认跟随原图，取消后自定宽高；LoRA 沿用当前项目在 Krea 2 环境下的设置。
+- Worker `Img2ImgWorker`（继承 `DualWorker`）：上传原图 → `build_graph(..., init_image=...)` Krea 2 img2img → 取回/落盘；输出 `NN_二采_原图名_序号.png`；sidecar 顶层 `source:"img2img"`，`img2img` 记录原图、denoise、模型、提示词、LoRA、宽高/步数/CFG、prompt_id；写图库/统计。不建项目、不进项目队列、不写项目断点；`_run_mode="img2img"` 时彻底停止不清项目断点；运行前先 `/free` 另一端 ComfyUI（如 E 盘 8189）模型；按钮在生成/队列期间禁用、结束自动恢复。
+- 验证：`py_compile` 通过；`--smoke` 退出 0；离屏 UI/图标/对话框/`accept()` 通过；**真实 Krea 2 img2img 小测**：1024×1024 / 8 步 / denoise 0.30 / 无 LoRA，68.5s 出图 1.19MB，sidecar `source:"img2img"`、`denoise 0.3`、原图名正确；测试用的是当前私有项目素材，**不收入公开 preview**。
+- 限制：固定 Krea 2；一次一张原图；不做 mask/inpaint/ControlNet；不新建项目/不进项目队列；批量需重复打开。
+- 备份：`06_备份与归档\Krea2图生图_开发前备份_20261225_220915`（gui.py / auto_gen.py / exe / spec / 配置 / 文档）。
+- 部署：新 exe SHA256 `28ffe4cf0380d62688977c2bd34d5ea6ab51850bcc7ea1b11c8181711164f8a2`，55.4MB，`--smoke` 0；已重新打开 app。
+
 ## 修复：切换项目时提示词被旧卡片覆盖（2026-12-25 00:14）
 
 - 症状：在项目下拉/跳转切换项目时，目标项目的提示词突然变空或变成上一个项目的卡片（用户反馈“没点进项目还有，点进去就没了”）。

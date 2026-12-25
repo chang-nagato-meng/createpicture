@@ -18,6 +18,7 @@
 | `02-library-masked.png` | 查图 / 图库：搜索结果与筛选 |
 | `03-upscale-masked.png` | 超分 / 分类：批量超分页 |
 | `04-grok-palace.jpg` | 示例成图：Krea2 三件套 + Grok 宫殿（3440×1440，21:9，SFW；完整提示词见仓库 `Krea2三件套_Grok宫殿示例.md`） |
+| `img2img_icon.png` | 新增“图生图 / 二采（Krea 2 img2img）”按钮图标（紫粉双画框 + 金色星芒；非成图） |
 
 说明：
 
