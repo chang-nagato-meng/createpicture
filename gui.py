@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox, QFrame, QGroupBox, QHBoxLayout, QFileDialog, QInputDialog, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
-    QFormLayout,
+    QFormLayout, QSizePolicy,
 )
 
 if getattr(sys, "frozen", False):
@@ -1869,6 +1869,7 @@ class ImageBoxSelector(QWidget):
     """Preview an image and let the user drag a rectangle (image-pixel coords)."""
 
     selectionChanged = Signal()
+    doubleClicked = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1876,10 +1877,10 @@ class ImageBoxSelector(QWidget):
         self._img_size = (0, 0)
         self._sel = None          # (x, y, w, h) in original image pixels
         self._drag_start = None
-        self.setMinimumSize(680, 360)
-        self.setFixedHeight(390)
+        self.setMinimumSize(680, 300)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setCursor(Qt.CrossCursor)
-        self.setToolTip("按住鼠标左键拖动，框住要重绘的区域；松手后框外保持原样。")
+        self.setToolTip("按住鼠标左键拖动，框住要重绘的区域；松手后框外保持原样。双击可全屏/还原。")
 
     def set_image(self, path):
         pm = QPixmap(str(path)) if path and os.path.isfile(str(path)) else QPixmap()
@@ -1985,6 +1986,13 @@ class ImageBoxSelector(QWidget):
         self.update()
         self.selectionChanged.emit()
 
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.doubleClicked.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
 
 class LocalRedrawDialog(QDialog):
     """框选局部重绘：选原图 → 画框 → 只重绘框内，框外像素保持原样。"""
@@ -1997,7 +2005,10 @@ class LocalRedrawDialog(QDialog):
         self._src_size = None
         self.setWindowTitle("局部重绘（框选）· Krea 2")
         self.setWindowIcon(make_local_redraw_icon(48))
-        self.setMinimumWidth(920)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint)
+        self.setSizeGripEnabled(True)
+        self.setMinimumSize(900, 650)
+        self.resize(1320, 900)
         self.setAcceptDrops(True)
 
         root = QVBoxLayout(self)
@@ -2020,9 +2031,16 @@ class LocalRedrawDialog(QDialog):
         src_row.addWidget(self.btn_pick)
         root.addLayout(src_row)
 
+        self.lbl_src_warn = QLabel("")
+        self.lbl_src_warn.setWordWrap(True)
+        self.lbl_src_warn.setStyleSheet("color:#b00020;")
+        self.lbl_src_warn.hide()
+        root.addWidget(self.lbl_src_warn)
+
         self.canvas = ImageBoxSelector()
         self.canvas.selectionChanged.connect(self._on_selection_changed)
-        root.addWidget(self.canvas)
+        self.canvas.doubleClicked.connect(self._toggle_fullscreen)
+        root.addWidget(self.canvas, 1)
 
         sel_row = QHBoxLayout()
         self.lbl_sel = QLabel("未框选：在图上按住左键拖动，框住要重绘的区域")
@@ -2096,6 +2114,14 @@ class LocalRedrawDialog(QDialog):
         self.sp_count.setFixedWidth(60)
         row_d.addWidget(self.sp_count)
         row_d.addSpacing(14)
+        row_d.addWidget(QLabel("步数："))
+        self.sp_steps = QSpinBox()
+        self.sp_steps.setRange(1, 30)
+        self.sp_steps.setValue(8)
+        self.sp_steps.setFixedWidth(58)
+        self.sp_steps.setToolTip("Krea 2 官方默认 8；手部/细节可试 10–12，耗时随之增加。")
+        row_d.addWidget(self.sp_steps)
+        row_d.addSpacing(14)
         row_d.addWidget(QLabel("种子："))
         self.ed_seed = QLineEdit("")
         self.ed_seed.setPlaceholderText("留空随机")
@@ -2120,6 +2146,10 @@ class LocalRedrawDialog(QDialog):
 
         btns = QHBoxLayout()
         btns.addStretch(1)
+        self.btn_full = QPushButton("全屏")
+        self.btn_full.setToolTip("全屏/还原；也可以直接点标题栏最大化、拖窗口边缘放大，或双击图片")
+        self.btn_full.clicked.connect(self._toggle_fullscreen)
+        btns.addWidget(self.btn_full)
         self.btn_cancel = QPushButton("取消")
         self.btn_cancel.clicked.connect(self.reject)
         btns.addWidget(self.btn_cancel)
@@ -2135,6 +2165,14 @@ class LocalRedrawDialog(QDialog):
         src0 = str(self.defaults.get("source") or "").strip()
         if src0:
             self._set_source(src0, quiet=True)
+
+    def _toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showNormal()
+            self.btn_full.setText("全屏")
+        else:
+            self.showFullScreen()
+            self.btn_full.setText("还原")
 
     def _refresh_lora_label(self):
         loras = self.defaults.get("loras") or []
@@ -2188,6 +2226,12 @@ class LocalRedrawDialog(QDialog):
         self.ed_source.setText(path)
         self._src_size = self._read_size(path)
         self.canvas.set_image(path)
+        fn = os.path.basename(path)
+        if ("预览" in fn) or ("preview" in fn.lower()) or ("_thumb" in fn.lower()):
+            self.lbl_src_warn.setText("⚠ 这是预览图，不是原图：%s\n局部重绘会基于它（最高 2000px），而且读不到原图 sidecar；建议改选原 PNG。" % fn)
+            self.lbl_src_warn.show()
+        else:
+            self.lbl_src_warn.hide()
         meta = self._sidecar_meta(path)
         if meta:
             p = str(meta.get("prompt") or "")
@@ -2278,6 +2322,7 @@ class LocalRedrawDialog(QDialog):
             "negative": self.ed_neg.toPlainText().strip(),
             "denoise": float(self.sp_denoise.value()),
             "count": int(self.sp_count.value()),
+            "steps": int(self.sp_steps.value()),
             "seed": seed_text,
             "working": int(self.combo_work.currentData() or 1024),
             "profile": int(self.defaults.get("profile", 0) or 0),
@@ -6744,16 +6789,24 @@ class MainWindow(QMainWindow):
             out["height"] = max(64, min(8192, int(cfg.get("height", 1024) or 1024)))
             comfy_out, target_out = effective_paths(cfg)
             out["out_dir"] = target_out
-            # default source: newest image in the output dir, so “二采上一张” is one click
+            # default source: newest full image in the output dir, skipping preview/thumb JPGs
             try:
                 imgs = []
+                fallback = []
                 for fn in os.listdir(target_out):
                     if fn.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")):
                         p = os.path.join(target_out, fn)
-                        if os.path.isfile(p):
-                            imgs.append((os.path.getmtime(p), p))
+                        if not os.path.isfile(p):
+                            continue
+                        item = (os.path.getmtime(p), p)
+                        if ("预览" in fn) or ("preview" in fn.lower()) or ("_thumb" in fn.lower()):
+                            fallback.append(item)
+                        else:
+                            imgs.append(item)
                 if imgs:
                     out["source"] = sorted(imgs)[-1][1]
+                elif fallback:
+                    out["source"] = sorted(fallback)[-1][1]
             except Exception:
                 pass
         except Exception as e:
@@ -7004,6 +7057,10 @@ class MainWindow(QMainWindow):
                 denoise = 0.60
             work = max(256, min(2048, int(params.get("working", 1024) or 1024)))
             cnt = max(1, min(10, int(params.get("count", 1) or 1)))
+            try:
+                run_steps = max(1, min(30, int(params.get("steps") or 8)))
+            except (TypeError, ValueError):
+                run_steps = 8
             seed_text = str(params.get("seed") or "").strip()
             seed_base = parse_seed_input(seed_text)
             if seed_text and seed_base is None:
@@ -7032,6 +7089,7 @@ class MainWindow(QMainWindow):
                 scfg["cfg"] = max(0.5, min(20.0, float(prof.get("ui_cfg") or 1.0)))
             except (TypeError, ValueError):
                 scfg["cfg"] = 1.0
+            scfg["steps"] = run_steps
             scfg["denoise"] = denoise
             loras = []
             for l in filter_lora_entries(params.get("loras") or [], prof):
