@@ -1,5 +1,12 @@
 # 更新记录
 
+## 新增：Agent 操控教程 + `agent_run.py` 桥接脚本（2026-12-26 上午）
+
+- 新增 [`AGENT操控教程.md`](AGENT操控教程.md)：给 AI Agent 的无人值守操作手册，覆盖配置模型、项目 0/1 起始编号、LoRA 的 `profile_loras` 真实生效路径、`--dry-run`、结果 JSON、退出码、批量循环、验收与已知坑。
+- 新增 `agent/agent_run.py`：离屏调用 app 自己的 `MainWindow.start_run()`；自动备份配置、按项目/新建临时项目跑图、替换 `QMessageBox` 避免离屏阻塞、等待并扫描新 PNG、读 sidecar、回查 ComfyUI `/history` 的执行图 LoRA；返回机器可读 JSON（`actual_loras` / `sidecar_loras` / `lora_match` / `warnings` / `exit_code`）。
+- 背景：`50_八千代×彩叶_004` 的 sidecar 记录 4 个 LoRA，但 `/history/90ac…` 执行图里 `KSampler` 直接接 `UNETLoader`、没有任何 LoRA 节点；`profiles[3].project_loras["八千代×彩叶·雨夜水族馆"]` 为空。教程把“只看 sidecar 会被骗、必须核对执行图”列为铁律，脚本会把不一致写进 `warnings` / `lora_match`。
+- 验证：`--dry-run --project 53` 通过（12 节点、3 LoRA、`lora_match=true`）；真实自检 1024×1024 / 4 步 / krea3 / 1 张，49.8s 出图，`actual_loras` 与请求一致；测试项目与测试图已清理。另记录了 5K 三连耗时 27:45 / 16:10 / 26:05 与重启 ComfyUI 的差异。
+
 ## 观测与排障：5K + 4 LoRA 功耗曲线、3 合 1 角色 LoRA 多人问题（2026-12-25 深夜）
 
 - 5K 4 LoRA（`COSMIC_PRINCES_KAGUYA...` 角色 0.90 + 极光 0.50 + 写实 0.35 + Z3Z4 0.25）实测：采样 **27:32**、VAE 约 3 分、总 **30:59**；`50_八千代×彩叶_002.png`（5160×2160，11.75MB）仍是 **3 人**（左八千代、中/右两彩叶）；第一张是左八千代 + 中/右两八千代；负向 `3girls` 在 CFG 1 下压不住 3 合 1 LoRA 的多人倾向。

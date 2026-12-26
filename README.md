@@ -7,7 +7,7 @@
 >
 > 工具本身不限制生成内容，请自行遵守所在地法律、模型许可和发布平台规则；请勿用其生成或传播违法、侵权或涉及未成年人的内容。
 
-**快速链接：** [预览图](#预览) · [示例成图](#示例成图) · [三件套示例](Krea2三件套_Grok宫殿示例.md) · [项目文档](项目文档.md) · [使用说明](使用说明.txt) · [更新记录](CHANGELOG.md) · [问题反馈](https://github.com/chang-nagato-meng/createpicture/issues) · [GitHub 仓库](https://github.com/chang-nagato-meng/createpicture)
+**快速链接：** [预览图](#预览) · [示例成图](#示例成图) · [三件套示例](Krea2三件套_Grok宫殿示例.md) · [Agent 操控教程](AGENT操控教程.md) · [项目文档](项目文档.md) · [使用说明](使用说明.txt) · [更新记录](CHANGELOG.md) · [问题反馈](https://github.com/chang-nagato-meng/createpicture/issues) · [GitHub 仓库](https://github.com/chang-nagato-meng/createpicture)
 
 ![主界面：生成 / 队列 / Krea2 / 每步 ETA（敏感队列项目名已遮挡）](preview/01-main-masked.png)
 
