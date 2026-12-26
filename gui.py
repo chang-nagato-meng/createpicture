@@ -827,6 +827,8 @@ def load_base_config():
                     "count": max(1, int(c.get("count") or 1)),
                     "enabled": _char_enabled(c),
                     "seed": str(c.get("seed") or "").strip(),
+                    "width": _char_dimension(c.get("width")),
+                    "height": _char_dimension(c.get("height")),
                 })
             if not characters and not is_multi and not is_dual:
                 characters = [{"name": "人物1", "prompt": "", "negative": "", "count": 4, "enabled": True, "seed": ""}]
@@ -938,6 +940,15 @@ def _char_enabled(ch):
     if isinstance(v, str):
         return v.strip().lower() not in ("0", "false", "no", "off")
     return bool(v)
+
+
+def _char_dimension(value):
+    """Per-character resolution override; 0/empty means use the project default."""
+    try:
+        n = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(8192, n))
 
 
 MULTI_DEFAULT_NEGATIVE = (
@@ -1213,6 +1224,31 @@ class PromptCard(QFrame):
         self.ed_seed.setClearButtonEnabled(True)
         self.ed_seed.setFixedWidth(120)
         head.addWidget(self.ed_seed)
+        head.addSpacing(12)
+        head.addWidget(QLabel("宽"))
+        self.sp_w = QSpinBox()
+        self.sp_w.setRange(0, 8192)
+        self.sp_w.setSingleStep(64)
+        self.sp_w.setSpecialValueText("默认")
+        self.sp_w.setFixedWidth(92)
+        self.sp_w.setToolTip(
+            "只控制这个人物的出图宽度：显示“默认”=跟随上方项目宽/高（若选了预设分辨率也按预设）；"
+            "填数字后这个人物的图按此宽度生成。")
+        self.sp_w.setValue(_char_dimension(data.get("width")))
+        head.addWidget(self.sp_w)
+        head.addWidget(QLabel("高"))
+        self.sp_h = QSpinBox()
+        self.sp_h.setRange(0, 8192)
+        self.sp_h.setSingleStep(64)
+        self.sp_h.setSpecialValueText("默认")
+        self.sp_h.setFixedWidth(92)
+        self.sp_h.setToolTip(
+            "只控制这个人物的出图高度：显示“默认”=跟随上方项目宽/高（若选了预设分辨率也按预设）；"
+            "填数字后这个人物的图按此高度生成。")
+        self.sp_h.setValue(_char_dimension(data.get("height")))
+        head.addWidget(self.sp_h)
+        self.sp_w.valueChanged.connect(lambda v: win.on_card_resolution_changed(self.index))
+        self.sp_h.valueChanged.connect(lambda v: win.on_card_resolution_changed(self.index))
         head.addStretch(1)
         btn_del = QPushButton("删除")
         btn_del.setObjectName("small")
@@ -1250,6 +1286,8 @@ class PromptCard(QFrame):
             "count": int(self.spin.value()),
             "enabled": bool(self.chk_run.isChecked()),
             "seed": str(self.ed_seed.text() or "").strip(),
+            "width": int(self.sp_w.value()),
+            "height": int(self.sp_h.value()),
         }
 
     def set_name(self, name):
@@ -1270,6 +1308,14 @@ class PromptCard(QFrame):
         self.spin.blockSignals(True)
         self.spin.setValue(max(1, min(999, int(count))))
         self.spin.blockSignals(False)
+
+    def set_resolution(self, width, height):
+        self.sp_w.blockSignals(True)
+        self.sp_w.setValue(_char_dimension(width))
+        self.sp_w.blockSignals(False)
+        self.sp_h.blockSignals(True)
+        self.sp_h.setValue(_char_dimension(height))
+        self.sp_h.blockSignals(False)
 
     def _set_drop_highlight(self, on):
         self.setStyleSheet("QFrame#card { border: 2px solid #3b82f6; border-radius: 8px; }" if on else "")
@@ -2407,10 +2453,17 @@ class GenerateWorker(QThread):
             if seed is None:
                 seed = pick_job_seed(None, idx)
             seed = int(seed)
+            run_cfg = cfg
+            if j.get("width") or j.get("height"):
+                run_cfg = dict(cfg)
+                if j.get("width"):
+                    run_cfg["width"] = int(j["width"])
+                if j.get("height"):
+                    run_cfg["height"] = int(j["height"])
             if j.get("multi"):
-                graph = auto_gen.build_multi_graph(cfg, j["multi"], seed, j["prefix"])
+                graph = auto_gen.build_multi_graph(run_cfg, j["multi"], seed, j["prefix"])
             else:
-                graph = auto_gen.build_graph(cfg, j["prompt"], j["negative"], seed, j["prefix"])
+                graph = auto_gen.build_graph(run_cfg, j["prompt"], j["negative"], seed, j["prefix"])
             try:
                 resp = auto_gen.post_json(server + "/prompt", {"prompt": graph, "client_id": client_id})
             except Exception as e:
@@ -2501,7 +2554,7 @@ class GenerateWorker(QThread):
             # 元数据 sidecar + 图库索引（写入失败不影响出图）
             for pth in final_paths:
                 try:
-                    meta = image_meta.build_run_meta(cfg, j, seed, pid, pth)
+                    meta = image_meta.build_run_meta(run_cfg, j, seed, pid, pth)
                     image_meta.write_sidecar(pth, meta)
                     try:
                         image_library.upsert_generated(pth, IMAGE_DB_PATH)
@@ -5495,6 +5548,7 @@ class MainWindow(QMainWindow):
                 if i < len(self.cards):
                     self.cards[i].set_enabled(_char_enabled(ch))
                     self.cards[i].set_count(int(ch.get("count", 1) or 1))
+                    self.cards[i].set_resolution(ch.get("width"), ch.get("height"))
         try:
             self.save_config()
         except Exception:
@@ -5526,6 +5580,17 @@ class MainWindow(QMainWindow):
             pass
         self.refresh_queue_list()
         self._refresh_roles_panel()
+
+    def on_card_resolution_changed(self, index):
+        if not (0 <= index < len(self.chars)) or not (0 <= index < len(self.cards)):
+            return
+        card = self.cards[index]
+        self.chars[index]["width"] = _char_dimension(card.sp_w.value())
+        self.chars[index]["height"] = _char_dimension(card.sp_h.value())
+        try:
+            self.save_config()
+        except Exception:
+            pass
 
     # ---------------- 项目队列 ----------------
     def _queue_lora_text(self, project_name):
@@ -6508,6 +6573,10 @@ class MainWindow(QMainWindow):
                 if cseed_text and cseed_base is None:
                     QMessageBox.warning(self, "种子", "「%s」的种子必须是 0–2147483647 的整数；留空随机。" % cname)
                     return False
+                cw = _char_dimension(ch.get("width"))
+                chh = _char_dimension(ch.get("height"))
+                job_w = cw if cw > 0 else int(cfg.get("width") or 0)
+                job_h = chh if chh > 0 else int(cfg.get("height") or 0)
                 for k in range(1, cnt + 1):
                     job_key = "%s|%s|%d|%d" % (prof.get("name", ""), pname, i, k)
                     if cseed_base is not None:
@@ -6519,6 +6588,7 @@ class MainWindow(QMainWindow):
                         "prompt": ch["prompt"].strip(), "negative": neg,
                         "prefix": "%s_%02d" % (auto_gen.safe_name(pname), i),
                         "seed": pick_job_seed(cseed_base, k),
+                        "width": job_w, "height": job_h,
                     })
 
         if not jobs:
