@@ -1,5 +1,17 @@
 # 更新记录
 
+## 新增：框选局部重绘（2026-12-26 傍晚）
+
+- 需求：图生图只能整张重绘；出图后想“框住手部/局部就能重绘”，其他像素保持原样。
+- 新增主工具栏 **`局部重绘`** 按钮（`make_local_redraw_icon` 图标）→ `LocalRedrawDialog`：选原图 / 拖入，`ImageBoxSelector` 在预览上拖动矩形（显示坐标、暗化框外、四角手柄、清除选区）；提示词只写框内内容；denoise 默认 **0.60**（0.55–0.75）；框内长边可选 768/1024/1280/1536；张数/种子可选。
+- 流程（`LocalRedrawWorker`）：框内裁剪 → 放大到指定长边（8 的倍数）→ 上传 ComfyUI → Krea 2 `build_graph(..., init_image=...)` img2img → 结果缩小回框尺寸 → 框内羽化 mask（约 8% 边距、GaussianBlur）贴回原图；**框外像素不参与重绘/不修改**；另存为新图，不覆盖原图。
+- 来源继承：`LocalRedrawDialog` 读取原图同名 `.json`（sidecar），自动带出 prompt/negative/LoRA/profile；避免用当前项目（可能是别的项目）的提示词/LoRA 去修旧图。用户可改提示词（有“清空提示词”按钮）。
+- 输出与元数据：`NN_局部重绘_原图名_序号.png`；sidecar `source:"local_redraw"` + `local_redraw{source_image, source_name, box, working, denoise, profile, prompt/negative, loras, prompt_id}`；`params.width/height` 记原图尺寸；写图库/统计；不新建项目、不进项目队列、不写 `批量进度.json`、不碰断点；`_run_mode="local_redraw"` 按图生图方式处理彻底停止。
+- 按钮状态：开始/队列/双采样/图生图/局部重绘/停止/`on_generated` 与 `_finish_queue` 同步禁用/恢复。
+- 验证：合成图 960×540、框 (330,160) 240×220、无 LoRA、denoise 0.6 → 41.2s 出图，框外 **0 像素变化**、框内 mean diff 18；真实 `54_长门META_001.png` 3840×2160、3 LoRA，框 (1700,860) 420×360 / denoise 0.65 → 71.8s 出 `55_局部重绘_54_长门META_001_001.png`；再框 (1720,940) 250×240 / denoise 0.60 → 75.2s 出 `_002.png`；两版框外均 **0 像素变化**，sidecar `source=local_redraw`、`box/working` 正确、3 LoRA 继承。
+- 限制：矩形框（无画笔/多边形）；框内是整块重绘，不是像素级修补——框大或 denoise 高会把纸包/衣袖/丝带一起改；提示词需描述框内内容，照抄整张场景提示词容易在框里重画整个人；仅 Krea 2 环境；不能撤销（结果另存，原图保留）；`local_redraw` 不参与 resume/队列/图库派生关系（图库按普通新图索引）。
+- 构建部署：PyInstaller 重新打包 `批量生图.spec`，新 exe SHA256 `EFA27F4E10E6FA8110F80B661E1697D5EA694B5FA0FF7936241948DDF03B6734`（根目录与 `dist` 一致；旧 exe 已备份到 `配置备份\替换APP前_20261226_1819`）；`--smoke` 退出 0。
+
 ## 新增：Agent 操控教程 + `agent_run.py` 桥接脚本（2026-12-26 上午）
 
 - 新增 [`AGENT操控教程.md`](AGENT操控教程.md)：给 AI Agent 的无人值守操作手册，覆盖配置模型、项目 0/1 起始编号、LoRA 的 `profile_loras` 真实生效路径、`--dry-run`、结果 JSON、退出码、批量循环、验收与已知坑。

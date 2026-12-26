@@ -9,6 +9,7 @@
 
 import copy
 import glob
+import io
 import json
 import os
 import random
@@ -22,7 +23,7 @@ import threading
 import time
 import uuid
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QMimeData, QLockFile, QPoint, QPointF, QSize
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QMimeData, QLockFile, QPoint, QPointF, QSize, QRectF
 from PySide6.QtGui import (QFont, QPixmap, QDesktopServices, QDrag, QIntValidator, QIcon, QPainter,
                            QColor, QPen, QBrush, QLinearGradient, QImage, QPolygonF)
 from PySide6.QtWidgets import (
@@ -1823,7 +1824,471 @@ def make_img2img_icon(size=64):
     return QIcon(pm)
 
 
-class Img2ImgDialog(QDialog):
+def make_local_redraw_icon(size=64):
+    """Feature icon: a photo with a dashed selection box and a brush stroke."""
+    size = max(16, int(size or 64))
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    g = QLinearGradient(0, 0, size, size)
+    g.setColorAt(0.0, QColor("#3f5bff"))
+    g.setColorAt(0.55, QColor("#9a4cff"))
+    g.setColorAt(1.0, QColor("#ff5f9e"))
+    p.setPen(Qt.NoPen)
+    p.setBrush(QBrush(g))
+    p.drawRoundedRect(1, 1, size - 2, size - 2, size * 0.24, size * 0.24)
+    # photo frame
+    p.setPen(QPen(QColor("#ffffff"), max(1.0, size * 0.055)))
+    p.setBrush(QColor(255, 255, 255, 235))
+    p.drawRoundedRect(size * 0.19, size * 0.23, size * 0.62, size * 0.54, size * 0.08, size * 0.08)
+    p.setPen(Qt.NoPen)
+    ig = QLinearGradient(0, size * 0.23, 0, size * 0.77)
+    ig.setColorAt(0.0, QColor("#7fd7ff"))
+    ig.setColorAt(0.55, QColor("#ffd0e2"))
+    ig.setColorAt(1.0, QColor("#ffe7a6"))
+    p.setBrush(QBrush(ig))
+    p.drawRoundedRect(size * 0.25, size * 0.29, size * 0.50, size * 0.42, size * 0.04, size * 0.04)
+    # dashed selection box
+    pen = QPen(QColor("#ff3b5c"), max(1.2, size * 0.065))
+    pen.setStyle(Qt.DashLine)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    p.drawRect(size * 0.38, size * 0.40, size * 0.34, size * 0.28)
+    # brush stroke / handle
+    p.setPen(QPen(QColor("#fff3b0"), max(1.2, size * 0.075)))
+    p.drawLine(QPointF(size * 0.40, size * 0.60), QPointF(size * 0.68, size * 0.47))
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#ffe36e"))
+    p.drawEllipse(QPointF(size * 0.83, size * 0.20), size * 0.075, size * 0.075)
+    p.end()
+    return QIcon(pm)
+
+
+class ImageBoxSelector(QWidget):
+    """Preview an image and let the user drag a rectangle (image-pixel coords)."""
+
+    selectionChanged = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pix = None
+        self._img_size = (0, 0)
+        self._sel = None          # (x, y, w, h) in original image pixels
+        self._drag_start = None
+        self.setMinimumSize(680, 360)
+        self.setFixedHeight(390)
+        self.setCursor(Qt.CrossCursor)
+        self.setToolTip("按住鼠标左键拖动，框住要重绘的区域；松手后框外保持原样。")
+
+    def set_image(self, path):
+        pm = QPixmap(str(path)) if path and os.path.isfile(str(path)) else QPixmap()
+        if pm.isNull():
+            self._pix = None
+            self._img_size = (0, 0)
+        else:
+            self._pix = pm
+            self._img_size = (pm.width(), pm.height())
+        self._sel = None
+        self._drag_start = None
+        self.update()
+        self.selectionChanged.emit()
+
+    def clear_selection(self):
+        self._sel = None
+        self._drag_start = None
+        self.update()
+        self.selectionChanged.emit()
+
+    def selection(self):
+        return tuple(self._sel) if self._sel else None
+
+    def _layout(self):
+        if not self._pix or not self._img_size[0] or not self._img_size[1]:
+            return (0.0, 0.0, 0.0, 0.0, 1.0)
+        m = 10.0
+        iw, ih = self._img_size
+        avail_w = max(1.0, self.width() - 2 * m)
+        avail_h = max(1.0, self.height() - 2 * m)
+        scale = min(avail_w / iw, avail_h / ih)
+        dw, dh = iw * scale, ih * scale
+        ox = (self.width() - dw) / 2.0
+        oy = (self.height() - dh) / 2.0
+        return (ox, oy, dw, dh, scale)
+
+    def _to_image(self, pos):
+        ox, oy, dw, dh, scale = self._layout()
+        iw, ih = self._img_size
+        x = int(round((pos.x() - ox) / max(scale, 1e-6)))
+        y = int(round((pos.y() - oy) / max(scale, 1e-6)))
+        return max(0, min(iw, x)), max(0, min(ih, y))
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.fillRect(self.rect(), QColor("#1f1f24"))
+        if not self._pix:
+            p.setPen(QColor("#c8c8d4"))
+            p.setFont(QFont("Microsoft YaHei UI", 10))
+            p.drawText(self.rect(), Qt.AlignCenter, "选择原图后，在这里按住左键拖动\n框住要重绘的部分")
+            p.end()
+            return
+        ox, oy, dw, dh, scale = self._layout()
+        p.drawPixmap(int(round(ox)), int(round(oy)), int(round(dw)), int(round(dh)), self._pix)
+        if self._sel:
+            x, y, w, h = self._sel
+            sx, sy = ox + x * scale, oy + y * scale
+            sw, sh = w * scale, h * scale
+            dim = QColor(0, 0, 0, 120)
+            p.fillRect(QRectF(ox, oy, dw, max(0.0, sy - oy)), dim)
+            p.fillRect(QRectF(ox, sy + sh, dw, max(0.0, oy + dh - (sy + sh))), dim)
+            p.fillRect(QRectF(ox, sy, max(0.0, sx - ox), sh), dim)
+            p.fillRect(QRectF(sx + sw, sy, max(0.0, ox + dw - (sx + sw)), sh), dim)
+            p.setPen(QPen(QColor("#ff3b5c"), 2.2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(QRectF(sx, sy, sw, sh))
+            # corner handles
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#ff3b5c"))
+            hs = 6.0
+            for hx, hy in ((sx, sy), (sx + sw, sy), (sx, sy + sh), (sx + sw, sy + sh)):
+                p.drawRect(QRectF(hx - hs / 2, hy - hs / 2, hs, hs))
+        p.end()
+
+    def mousePressEvent(self, event):
+        if not self._pix or event.button() != Qt.LeftButton:
+            return
+        x, y = self._to_image(event.position().toPoint())
+        self._drag_start = (x, y)
+        self._sel = (x, y, 1, 1)
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        if not self._pix or self._drag_start is None:
+            return
+        x0, y0 = self._drag_start
+        x1, y1 = self._to_image(event.position().toPoint())
+        x, y = min(x0, x1), min(y0, y1)
+        w, h = max(1, abs(x1 - x0)), max(1, abs(y1 - y0))
+        iw, ih = self._img_size
+        w = min(w, iw - x)
+        h = min(h, ih - y)
+        self._sel = (x, y, max(1, w), max(1, h))
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_start is None:
+            return
+        self._drag_start = None
+        if self._sel and (self._sel[2] < 8 or self._sel[3] < 8):
+            self._sel = None
+        self.update()
+        self.selectionChanged.emit()
+
+
+class LocalRedrawDialog(QDialog):
+    """框选局部重绘：选原图 → 画框 → 只重绘框内，框外像素保持原样。"""
+
+    def __init__(self, parent, cfg, defaults=None):
+        super().__init__(parent)
+        self.cfg = cfg or {}
+        self.defaults = copy.deepcopy(defaults or {})
+        self.result_data = None
+        self._src_size = None
+        self.setWindowTitle("局部重绘（框选）· Krea 2")
+        self.setWindowIcon(make_local_redraw_icon(48))
+        self.setMinimumWidth(920)
+        self.setAcceptDrops(True)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(9)
+        head = QLabel(
+            "<b>局部重绘（框选）</b>　<span style='color:#666'>在图上拖一个框，只重绘框内；框外保持原样</span><br>"
+            "<span style='color:#666'>框内会裁出、放大到指定分辨率重绘，再羽化贴回；结果另存为新图，不覆盖原图。</span>")
+        head.setWordWrap(True)
+        root.addWidget(head)
+
+        src_row = QHBoxLayout()
+        src_row.addWidget(QLabel("原图："))
+        self.ed_source = QLineEdit(str(self.defaults.get("source") or ""))
+        self.ed_source.setPlaceholderText("选择或拖入一张已有图片（PNG / JPG / WebP）")
+        self.ed_source.returnPressed.connect(lambda: self._set_source(self.ed_source.text()))
+        src_row.addWidget(self.ed_source, 1)
+        self.btn_pick = QPushButton("选择图片…")
+        self.btn_pick.clicked.connect(self.pick_source)
+        src_row.addWidget(self.btn_pick)
+        root.addLayout(src_row)
+
+        self.canvas = ImageBoxSelector()
+        self.canvas.selectionChanged.connect(self._on_selection_changed)
+        root.addWidget(self.canvas)
+
+        sel_row = QHBoxLayout()
+        self.lbl_sel = QLabel("未框选：在图上按住左键拖动，框住要重绘的区域")
+        self.lbl_sel.setStyleSheet("color:#555;")
+        sel_row.addWidget(self.lbl_sel, 1)
+        self.btn_clear_sel = QPushButton("清除选区")
+        self.btn_clear_sel.clicked.connect(self.canvas.clear_selection)
+        sel_row.addWidget(self.btn_clear_sel)
+        root.addLayout(sel_row)
+
+        hint = QLabel("局部提示词只描述<b>框内内容</b>（例如：一只手握着向日葵花束，五指自然、拇指可见）；"
+                      "不要照抄整张场景提示词，否则模型容易在框里重画整个人。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#8a4b00; background:#fff7e6; border:1px solid #ffe0a3; border-radius:6px; padding:5px 8px;")
+        root.addWidget(hint)
+
+        self.ed_prompt = QPlainTextEdit()
+        self.ed_prompt.setPlainText(str(self.defaults.get("prompt") or ""))
+        self.ed_prompt.setPlaceholderText("框内正面提示词，例如：one hand holding a bouquet of sunflowers, five fingers, natural grip, detailed hand")
+        self.ed_prompt.setFixedHeight(82)
+        self.ed_neg = QPlainTextEdit()
+        self.ed_neg.setPlainText(str(self.defaults.get("negative") or ""))
+        self.ed_neg.setPlaceholderText("框内负面提示词，例如：bad hands, extra fingers, missing fingers, fused fingers, deformed hand, extra arm")
+        self.ed_neg.setFixedHeight(56)
+        prompt_head = QHBoxLayout()
+        prompt_head.addWidget(QLabel("框内正面提示词："))
+        prompt_head.addStretch(1)
+        self.btn_clear_prompt = QPushButton("清空提示词")
+        self.btn_clear_prompt.setToolTip("把整张场景的提示词清掉，改写成框内内容")
+        self.btn_clear_prompt.clicked.connect(lambda: self.ed_prompt.clear())
+        prompt_head.addWidget(self.btn_clear_prompt)
+        root.addLayout(prompt_head)
+        root.addWidget(self.ed_prompt)
+        root.addWidget(QLabel("框内负面提示词："))
+        root.addWidget(self.ed_neg)
+
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        env_row = QHBoxLayout()
+        _pname = str(self.defaults.get("profile_name") or "")
+        try:
+            for _pi, _pn in self.defaults.get("profiles") or []:
+                if int(_pi) == int(self.defaults.get("profile", 0)):
+                    _pname = str(_pn)
+                    break
+        except Exception:
+            pass
+        self.lbl_env = QLabel(_pname or "Krea 2")
+        env_row.addWidget(self.lbl_env)
+        env_row.addSpacing(16)
+        self.lbl_lora = QLabel("")
+        self.lbl_lora.setStyleSheet("color:#555;")
+        env_row.addWidget(self.lbl_lora, 1)
+        form.addRow("Krea 2 环境：", env_row)
+
+        row_d = QHBoxLayout()
+        self.sp_denoise = QDoubleSpinBox()
+        self.sp_denoise.setRange(0.10, 1.0)
+        self.sp_denoise.setSingleStep(0.05)
+        self.sp_denoise.setDecimals(2)
+        self.sp_denoise.setValue(float(self.defaults.get("local_denoise", 0.60) or 0.60))
+        self.sp_denoise.setFixedWidth(80)
+        self.sp_denoise.setToolTip("0.55–0.75 常用；太低修不动手，太高会换手/改袖子。")
+        row_d.addWidget(self.sp_denoise)
+        row_d.addWidget(QLabel("重绘幅度；0.55–0.75 常用"))
+        row_d.addSpacing(14)
+        row_d.addWidget(QLabel("张数："))
+        self.sp_count = QSpinBox()
+        self.sp_count.setRange(1, 10)
+        self.sp_count.setValue(1)
+        self.sp_count.setFixedWidth(60)
+        row_d.addWidget(self.sp_count)
+        row_d.addSpacing(14)
+        row_d.addWidget(QLabel("种子："))
+        self.ed_seed = QLineEdit("")
+        self.ed_seed.setPlaceholderText("留空随机")
+        self.ed_seed.setFixedWidth(150)
+        row_d.addWidget(self.ed_seed)
+        row_d.addStretch(1)
+        form.addRow("denoise：", row_d)
+
+        row_w = QHBoxLayout()
+        row_w.addWidget(QLabel("框内长边："))
+        self.combo_work = QComboBox()
+        for v in (768, 1024, 1280, 1536):
+            self.combo_work.addItem("%d px" % v, v)
+        self.combo_work.setCurrentIndex(1)
+        self.combo_work.setFixedWidth(100)
+        self.combo_work.setToolTip("框内裁剪后放大到该长边再重绘；手部小框建议 1024。")
+        row_w.addWidget(self.combo_work)
+        row_w.addWidget(QLabel("（框外像素不动）"))
+        row_w.addStretch(1)
+        form.addRow("重绘分辨率：", row_w)
+        root.addLayout(form)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        self.btn_cancel = QPushButton("取消")
+        self.btn_cancel.clicked.connect(self.reject)
+        btns.addWidget(self.btn_cancel)
+        self.btn_go = QPushButton("开始局部重绘")
+        self.btn_go.setObjectName("primary")
+        self.btn_go.setIcon(make_local_redraw_icon(20))
+        self.btn_go.setEnabled(False)
+        self.btn_go.clicked.connect(self.accept)
+        btns.addWidget(self.btn_go)
+        root.addLayout(btns)
+
+        self._refresh_lora_label()
+        src0 = str(self.defaults.get("source") or "").strip()
+        if src0:
+            self._set_source(src0, quiet=True)
+
+    def _refresh_lora_label(self):
+        loras = self.defaults.get("loras") or []
+        if loras:
+            txt = "、".join("%s ×%.2f" % (str(l.get("name") or ""), float(l.get("strength", 0.8) or 0.8))
+                           for l in loras[:6])
+            if len(loras) > 6:
+                txt += " 等 %d 个" % len(loras)
+        else:
+            txt = "无"
+        self.lbl_lora.setText("LoRA：" + txt)
+
+    def _on_selection_changed(self):
+        sel = self.canvas.selection()
+        if sel:
+            x, y, w, h = sel
+            self.lbl_sel.setText("框选：x=%d, y=%d, %d × %d px（只重绘框内）" % (x, y, w, h))
+        else:
+            self.lbl_sel.setText("未框选：在图上按住左键拖动，框住要重绘的区域")
+        self.btn_go.setEnabled(bool(sel and os.path.isfile(self.ed_source.text().strip().strip('"'))))
+
+    @staticmethod
+    def _read_size(path):
+        try:
+            im = QImage(str(path))
+            if not im.isNull():
+                return int(im.width()), int(im.height())
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _sidecar_meta(path):
+        try:
+            jp = os.path.splitext(str(path))[0] + ".json"
+            if os.path.isfile(jp):
+                with open(jp, "r", encoding="utf-8-sig") as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    return d
+        except Exception:
+            pass
+        return None
+
+    def _set_source(self, path, quiet=False):
+        path = str(path or "").strip().strip('"')
+        if not path or not os.path.isfile(path):
+            if not quiet:
+                QMessageBox.warning(self, "局部重绘", "找不到这张图片：\n%s" % path)
+            return
+        self.ed_source.setText(path)
+        self._src_size = self._read_size(path)
+        self.canvas.set_image(path)
+        meta = self._sidecar_meta(path)
+        if meta:
+            p = str(meta.get("prompt") or "")
+            n = str(meta.get("negative") or "")
+            if p.strip():
+                self.ed_prompt.setPlainText(p)
+            if n.strip():
+                self.ed_neg.setPlainText(n)
+            # 原图如果是别的项目/环境生成，沿用它的 LoRA 与环境，避免风格跑掉。
+            sl = [x for x in (meta.get("loras") or []) if isinstance(x, dict)]
+            if sl:
+                self.defaults["loras"] = copy.deepcopy(sl)
+                self._refresh_lora_label()
+            prof_name = str(meta.get("profile") or "")
+            if prof_name:
+                for pi, pn in self.defaults.get("profiles") or []:
+                    if str(pn) == prof_name:
+                        self.defaults["profile"] = int(pi)
+                        self.lbl_env.setText(prof_name)
+                        break
+        self._on_selection_changed()
+
+    def pick_source(self):
+        start = str(self.defaults.get("out_dir") or self.ed_source.text() or "")
+        if start and os.path.isfile(start):
+            start = os.path.dirname(start)
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择要做局部重绘的原图", start,
+            "图片 (*.png *.jpg *.jpeg *.webp *.bmp);;所有文件 (*.*)")
+        if path:
+            self._set_source(path)
+
+    def dragEnterEvent(self, event):
+        try:
+            if event.mimeData().hasUrls():
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+        except Exception:
+            event.ignore()
+
+    def dropEvent(self, event):
+        try:
+            for u in event.mimeData().urls():
+                p = u.toLocalFile()
+                if p and os.path.isfile(p):
+                    self._set_source(p)
+                    event.acceptProposedAction()
+                    return
+        except Exception:
+            pass
+        event.ignore()
+
+    def accept(self):
+        src = self.ed_source.text().strip().strip('"')
+        if not src or not os.path.isfile(src):
+            QMessageBox.warning(self, "局部重绘", "请先选择一张存在的原图。")
+            return
+        sel = self.canvas.selection()
+        if not sel:
+            QMessageBox.warning(self, "局部重绘", "请先在图上按住左键拖动，框住要重绘的区域。")
+            return
+        x, y, w, h = [int(v) for v in sel]
+        if w < 16 or h < 16:
+            QMessageBox.warning(self, "局部重绘", "框选区域太小（至少 16×16 px）；请框大一点。")
+            return
+        seed_text = self.ed_seed.text().strip()
+        seed_base = parse_seed_input(seed_text)
+        if seed_text and seed_base is None:
+            QMessageBox.warning(self, "种子", "种子必须是 0–2147483647 的整数；留空随机。")
+            return
+        loras = []
+        for l in self.defaults.get("loras") or []:
+            if not isinstance(l, dict):
+                continue
+            nm = str(l.get("name") or "").strip()
+            if not nm:
+                continue
+            try:
+                st = float(l.get("strength", 0.8))
+            except (TypeError, ValueError):
+                st = 0.8
+            loras.append({"name": nm, "strength": st, "note": str(l.get("note") or "")})
+        self.result_data = {
+            "source": src,
+            "box": [x, y, w, h],
+            "prompt": self.ed_prompt.toPlainText().strip(),
+            "negative": self.ed_neg.toPlainText().strip(),
+            "denoise": float(self.sp_denoise.value()),
+            "count": int(self.sp_count.value()),
+            "seed": seed_text,
+            "working": int(self.combo_work.currentData() or 1024),
+            "profile": int(self.defaults.get("profile", 0) or 0),
+            "profile_name": str(self.lbl_env.text() or ""),
+            "loras": loras,
+            "out_dir": str(self.defaults.get("out_dir") or ""),
+        }
+        super().accept()
+
+
+class DualDialog(QDialog):
     """Krea 2 图生图 / 二采：pick an existing image + prompt/denoise, run img2img via current project setup."""
 
     def __init__(self, parent, cfg, defaults=None):
@@ -2958,6 +3423,177 @@ class Img2ImgWorker(DualWorker):
         self.sig_done.emit(completed, new_files)
 
 
+class LocalRedrawWorker(Img2ImgWorker):
+    """框选局部重绘：裁剪框内 → 放大到指定分辨率用 Krea 2 img2img 重绘 → 羽化贴回。
+
+    框外像素不动；结果另存为新图，不写项目进度/队列。
+    """
+
+    def run(self):
+        cfg = self.cfg
+        new_files = []
+        completed = True
+        project_no = int(cfg.get("project", 0)) + 1
+        seq_map = {}
+        upload_cache = {}
+        temp_paths = []
+        try:
+            from PIL import Image, ImageDraw, ImageFilter
+            for idx, j in enumerate(self.jobs, 1):
+                if self.stop.is_set():
+                    completed = False
+                    break
+                seed = j.get("seed")
+                if seed is None:
+                    seed = pick_job_seed(None, idx)
+                seed = int(seed)
+                server = str(j.get("server") or cfg.get("server") or "").rstrip("/")
+                charname = j.get("charname") or "局部重绘"
+                t0 = time.time()
+                try:
+                    src = str(j.get("source") or "")
+                    if not src or not os.path.isfile(src):
+                        self.sig_log.emit("[错误] 原图不存在：%s" % src)
+                        completed = False
+                        break
+                    base = Image.open(src).convert("RGB")
+                    ow, oh = base.size
+                    box = list(j.get("box") or [])
+                    if len(box) < 4:
+                        self.sig_log.emit("[错误] 缺少框选区域")
+                        completed = False
+                        break
+                    x, y, w, h = [int(v) for v in box[:4]]
+                    x = max(0, min(ow - 1, x))
+                    y = max(0, min(oh - 1, y))
+                    w = max(16, min(w, ow - x))
+                    h = max(16, min(h, oh - y))
+                    crop = base.crop((x, y, x + w, y + h))
+                    work = max(256, min(2048, int(j.get("working") or 1024)))
+                    scale = float(work) / float(max(w, h))
+                    tw = max(64, int(round(w * scale)))
+                    th = max(64, int(round(h * scale)))
+                    tw = max(64, (tw // 8) * 8)
+                    th = max(64, (th // 8) * 8)
+                    crop_resized = crop.resize((tw, th), Image.LANCZOS)
+                    tmp_dir = os.path.join(tempfile.gettempdir(), "createpicture_local")
+                    os.makedirs(tmp_dir, exist_ok=True)
+                    cp = os.path.join(tmp_dir, "crop_%d_%d_%d.png" % (os.getpid(), idx, int(time.time() * 1000)))
+                    crop_resized.save(cp, "PNG")
+                    temp_paths.append(cp)
+                    ukey = (src, (x, y, w, h), work)
+                    if ukey not in upload_cache:
+                        upload_cache[ukey] = auto_gen.upload_image(server, cp)
+                    uploaded = upload_cache[ukey]
+                    prefix = "%s_%02d" % (j.get("prefix") or "local", int(j.get("k") or 1))
+                    graph_cfg = copy.deepcopy(j["graph_cfg"])
+                    graph_cfg["width"] = tw
+                    graph_cfg["height"] = th
+                    graph = auto_gen.build_graph(graph_cfg, j["prompt"], j["negative"], seed,
+                                                 prefix, init_image=uploaded)
+                    self.sig_log.emit("[局部重绘 %d/%d] 框 (%d,%d) %d×%d → %d×%d，denoise=%.2f，LoRA %d个..." % (
+                        idx, len(self.jobs), x, y, w, h, tw, th,
+                        float(j.get("denoise", 0.60)), len(j.get("loras") or [])))
+                    pid, hist = self._run_graph(server, graph, "局部重绘")
+                    if hist is None:
+                        completed = False
+                        break
+                    img = self._first_image(hist)
+                    if not img:
+                        self.sig_log.emit("[错误] 局部重绘没有返回图片")
+                        completed = False
+                        break
+                    data = auto_gen.fetch_image_bytes(
+                        server, img.get("filename"), img.get("subfolder", ""), img.get("type", "output"))
+                    patch = Image.open(io.BytesIO(data)).convert("RGB").resize((w, h), Image.LANCZOS)
+                    # feather inside the box only; outside the box is never touched
+                    feather = max(4, min(28, int(min(w, h) * 0.08)))
+                    mask = Image.new("L", (w, h), 0)
+                    draw = ImageDraw.Draw(mask)
+                    if w - 2 * feather > 0 and h - 2 * feather > 0:
+                        draw.rectangle([feather, feather, w - feather - 1, h - feather - 1], fill=255)
+                    else:
+                        draw.rectangle([0, 0, w - 1, h - 1], fill=255)
+                    if feather >= 2:
+                        mask = mask.filter(ImageFilter.GaussianBlur(feather / 2.0))
+                    out_img = base.copy()
+                    out_img.paste(patch, (x, y), mask)
+                    sk = (j.get("pi", 1), charname)
+                    seq = seq_map.get(sk, 1)
+                    os.makedirs(self.target_out, exist_ok=True)
+                    dst, seq = alloc_output_path(self.target_out, project_no, charname, seq)
+                    out_img.save(dst, "PNG")
+                    seq_map[sk] = seq
+                    new_files.append(dst)
+                    final_names = [os.path.basename(dst)]
+                    try:
+                        job_meta = {"char": j.get("char", ""), "pi": j.get("pi", 1),
+                                    "k": j.get("k", 1), "count": j.get("count", 1),
+                                    "charname": charname, "prompt": j["prompt"],
+                                    "negative": j["negative"], "loras": j.get("loras") or []}
+                        meta_cfg = copy.deepcopy(graph_cfg)
+                        meta_cfg["width"] = ow
+                        meta_cfg["height"] = oh
+                        meta = image_meta.build_run_meta(
+                            meta_cfg, job_meta, seed, pid, dst,
+                            profile_name=j.get("profile_name"))
+                        meta["params"]["denoise"] = float(j.get("denoise", 0.60))
+                        meta["source"] = "local_redraw"
+                        meta["local_redraw"] = {
+                            "source_image": src,
+                            "source_name": os.path.basename(src),
+                            "box": [x, y, w, h],
+                            "working": [tw, th],
+                            "denoise": float(j.get("denoise", 0.60)),
+                            "profile": j.get("profile_name"),
+                            "prompt": j["prompt"], "negative": j["negative"],
+                            "loras": j.get("loras") or [],
+                            "width": ow, "height": oh,
+                            "steps": int(graph_cfg.get("steps", 0)),
+                            "cfg": float(graph_cfg.get("cfg", 1.0)),
+                            "prompt_id": str(pid or ""),
+                        }
+                        image_meta.write_sidecar(dst, meta)
+                        try:
+                            image_library.upsert_generated(dst, IMAGE_DB_PATH)
+                        except Exception as e:
+                            self.sig_log.emit("[索引] %s" % e)
+                    except Exception as e:
+                        self.sig_log.emit("[元数据] %s" % e)
+                    try:
+                        add_stat_record({"time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                         "date": time.strftime("%Y-%m-%d"),
+                                         "seconds": round(time.time() - t0, 2),
+                                         "project": j.get("char", "局部重绘"), "char": 1,
+                                         "k": j.get("k", 1)})
+                    except Exception:
+                        pass
+                    dur = time.time() - t0
+                    self.sig_job_seconds.emit(dur)
+                    self.sig_progress.emit(idx, len(self.jobs))
+                    self.sig_log.emit("[%d/%d] 局部重绘 第%d/%d张  %.1fs  %s" % (
+                        idx, len(self.jobs), j.get("k", 1), j.get("count", 1),
+                        dur, ", ".join(final_names)))
+                except Exception as e:
+                    self.sig_log.emit("[局部重绘异常] %s" % e)
+                    completed = False
+                    break
+        finally:
+            for ws, _cid in self._ws_map.values():
+                try:
+                    if ws is not None:
+                        ws.close()
+                except Exception:
+                    pass
+            for cp in temp_paths:
+                try:
+                    if os.path.isfile(cp):
+                        os.remove(cp)
+                except Exception:
+                    pass
+        self.sig_done.emit(completed, new_files)
+
+
 class ProjectRolesPanel(QWidget):
     """Right-hand panel: per-project character enable/count editing (embedded, shown on project click)."""
 
@@ -3538,6 +4174,14 @@ class MainWindow(QMainWindow):
             "不新建项目、不进项目队列，结果直接进 出图 目录。")
         self.btn_add_img2img.clicked.connect(self.open_img2img_dialog)
         top.addWidget(self.btn_add_img2img)
+        self.btn_add_local = QPushButton("局部重绘")
+        self.btn_add_local.setIcon(make_local_redraw_icon(20))
+        self.btn_add_local.setIconSize(QSize(20, 20))
+        self.btn_add_local.setToolTip(
+            "局部重绘（框选）：选一张图，在图上拖框，只重绘框内；框外像素保持原样。"
+            "框内会裁出放大重绘再羽化贴回，结果另存到 出图 目录。")
+        self.btn_add_local.clicked.connect(self.open_local_redraw_dialog)
+        top.addWidget(self.btn_add_local)
         self.btn_del_project = QPushButton("－项目")
         self.btn_del_project.clicked.connect(self.remove_char)
         top.addWidget(self.btn_del_project)
@@ -5883,6 +6527,7 @@ class MainWindow(QMainWindow):
         self.btn_add_multi.setEnabled(False)
         self.btn_add_dual.setEnabled(False)
         self.btn_add_img2img.setEnabled(False)
+        self.btn_add_local.setEnabled(False)
         self.btn_del_project.setEnabled(False)
         self.append_log("—— 项目队列开始：%d 个项目%s ——" % (
             len(valid), ("；跳过空项目：" + "、".join(skipped)) if skipped else ""))
@@ -5969,6 +6614,7 @@ class MainWindow(QMainWindow):
         self.btn_add_multi.setEnabled(True)
         self.btn_add_dual.setEnabled(True)
         self.btn_add_img2img.setEnabled(True)
+        self.btn_add_local.setEnabled(True)
         self.btn_del_project.setEnabled(True)
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
@@ -6265,6 +6911,7 @@ class MainWindow(QMainWindow):
             self.btn_add_multi.setEnabled(False)
             self.btn_add_dual.setEnabled(False)
             self.btn_add_img2img.setEnabled(False)
+            self.btn_add_local.setEnabled(False)
             self.btn_del_project.setEnabled(False)
             self.progress.setRange(0, len(jobs))
             self.progress.setValue(0)
@@ -6287,6 +6934,206 @@ class MainWindow(QMainWindow):
             return True
         except Exception as e:
             QMessageBox.warning(self, "图生图", "启动图生图失败：%s" % e)
+            return False
+
+    def open_local_redraw_dialog(self):
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(self, "局部重绘", "当前正在生成，先等它结束或停止后再开局部重绘。")
+            return
+        try:
+            defaults = self._img2img_defaults()
+            if not defaults.get("profiles"):
+                QMessageBox.warning(self, "局部重绘", "当前配置里没有 Krea 2 环境，无法做局部重绘。")
+                return
+            dlg = LocalRedrawDialog(self, self.cfg, defaults)
+            if dlg.exec() != QDialog.Accepted or not dlg.result_data:
+                return
+            self.start_local_redraw_run(dlg.result_data)
+        except Exception as e:
+            QMessageBox.warning(self, "局部重绘", "打开局部重绘失败：%s" % e)
+
+    def start_local_redraw_run(self, params):
+        """Run one 框选局部重绘 (crop -> Krea2 img2img -> feather paste back)."""
+        if not isinstance(params, dict):
+            return False
+        try:
+            self._store_current_project_lora()
+            cfg = self.collect_config()
+            proj = cfg["projects"][int(cfg.get("project", 0))]
+            pname = str(proj.get("name") or "局部重绘")
+            profs = cfg.get("profiles") or []
+            pi = int(params.get("profile", cfg.get("profile", 0)))
+            if not (0 <= pi < len(profs)):
+                QMessageBox.warning(self, "局部重绘", "Krea 2 环境无效，请重新选择。")
+                return False
+            prof = profs[pi]
+            if profile_engine(prof) != "krea2":
+                QMessageBox.warning(self, "局部重绘", "局部重绘只能使用 Krea 2 环境，请重新选择。")
+                return False
+            source = str(params.get("source") or "").strip()
+            if not source or not os.path.isfile(source):
+                QMessageBox.warning(self, "局部重绘", "原图不存在：\n%s" % source)
+                return False
+            box = params.get("box") or []
+            if not (isinstance(box, (list, tuple)) and len(box) >= 4):
+                QMessageBox.warning(self, "局部重绘", "请先在图上框选要重绘的区域。")
+                return False
+            try:
+                x, y, w, h = [int(v) for v in box[:4]]
+            except (TypeError, ValueError):
+                QMessageBox.warning(self, "局部重绘", "框选区域无效，请重新框选。")
+                return False
+            try:
+                from PIL import Image as _Image
+                with _Image.open(source) as _im:
+                    ow, oh = _im.size
+                x = max(0, min(ow - 1, x))
+                y = max(0, min(oh - 1, y))
+                w = max(16, min(w, ow - x))
+                h = max(16, min(h, oh - y))
+            except Exception:
+                pass
+            if w < 16 or h < 16:
+                QMessageBox.warning(self, "局部重绘", "框选区域太小；请框大一点（至少 16×16）。")
+                return False
+            prompt = str(params.get("prompt") or "").strip()
+            negative = str(params.get("negative") or "").strip()
+            try:
+                denoise = max(0.10, min(1.0, float(params.get("denoise", 0.60))))
+            except (TypeError, ValueError):
+                denoise = 0.60
+            work = max(256, min(2048, int(params.get("working", 1024) or 1024)))
+            cnt = max(1, min(10, int(params.get("count", 1) or 1)))
+            seed_text = str(params.get("seed") or "").strip()
+            seed_base = parse_seed_input(seed_text)
+            if seed_text and seed_base is None:
+                QMessageBox.warning(self, "种子", "种子必须是 0–2147483647 的整数；留空随机。")
+                return False
+
+            scfg = copy.deepcopy(cfg)
+            scfg["profile"] = pi
+            scfg["server"] = prof.get("server", cfg.get("server", ""))
+            scfg["engine"] = "krea2"
+            scfg["krea_unet"] = str(prof.get("krea_unet") or prof.get("checkpoint") or "krea2_turbo_fp8.safetensors").strip()
+            scfg["krea_clip"] = str(prof.get("krea_clip") or "qwen3vl_4b_fp8_scaled.safetensors").strip()
+            scfg["krea_vae"] = str(prof.get("krea_vae") or "qwen_image_vae.safetensors").strip()
+            scfg["krea_sampler"] = str(prof.get("krea_sampler") or "euler").strip() or "euler"
+            scfg["krea_scheduler"] = str(prof.get("krea_scheduler") or "simple").strip() or "simple"
+            scfg["sampler_name"] = scfg["krea_sampler"]
+            scfg["scheduler"] = scfg["krea_scheduler"]
+            scfg["checkpoint"] = str(prof.get("checkpoint") or scfg["krea_unet"])
+            scfg["width"] = w
+            scfg["height"] = h
+            try:
+                scfg["steps"] = max(1, min(150, int(prof.get("ui_steps") or 8)))
+            except (TypeError, ValueError):
+                scfg["steps"] = 8
+            try:
+                scfg["cfg"] = max(0.5, min(20.0, float(prof.get("ui_cfg") or 1.0)))
+            except (TypeError, ValueError):
+                scfg["cfg"] = 1.0
+            scfg["denoise"] = denoise
+            loras = []
+            for l in filter_lora_entries(params.get("loras") or [], prof):
+                nm = str(l.get("name") or "").strip()
+                if not nm:
+                    continue
+                try:
+                    st = float(l.get("strength", 0.8))
+                except (TypeError, ValueError):
+                    st = 0.8
+                loras.append({"name": nm, "strength": st, "note": str(l.get("note") or "")})
+            if loras:
+                try:
+                    avail = set(available_loras(prof))
+                except Exception:
+                    avail = set()
+                miss = [x["name"] for x in loras if x["name"] not in avail]
+                if miss:
+                    self.append_log("[警告] Krea 2 环境找不到 LoRA，已跳过：%s" % ", ".join(miss))
+                    loras = [x for x in loras if x["name"] not in miss]
+            scfg["loras"] = loras
+
+            if not self.ensure_comfyui(scfg, prof):
+                QMessageBox.warning(self, "连不上 ComfyUI",
+                                    "Krea 2（C盘 8188）连不上或启动失败；请检查启动脚本/端口。")
+                return False
+            target_server = str(scfg.get("server") or "").rstrip("/")
+            for p in profs:
+                srv = str(p.get("server") or "").rstrip("/")
+                if srv and srv != target_server:
+                    try:
+                        auto_gen.free_server(srv)
+                    except Exception:
+                        pass
+
+            comfy_out, target_out = effective_paths(cfg)
+            try:
+                os.makedirs(target_out, exist_ok=True)
+            except Exception:
+                pass
+            stem = auto_gen.safe_name(os.path.splitext(os.path.basename(source))[0]) or "img"
+            charname = ("局部重绘_" + stem)[:32]
+            prefix = "local_" + auto_gen.safe_name(pname)
+            jobs = []
+            for k in range(1, cnt + 1):
+                jseed = pick_job_seed(seed_base, k)
+                jobs.append({
+                    "key": "local|%s|%s|%d" % (source, seed_base if seed_base is not None else "", k),
+                    "char": pname, "pi": 1, "k": k, "count": cnt,
+                    "charname": charname, "prefix": prefix, "source": source,
+                    "box": [x, y, w, h], "working": work,
+                    "prompt": prompt, "negative": negative, "loras": loras,
+                    "profile_name": str(prof.get("name") or "Krea 2"),
+                    "server": scfg["server"], "graph_cfg": scfg,
+                    "denoise": denoise, "seed": jseed,
+                })
+
+            state = {"done": {}}
+            self._run_mode = "local_redraw"
+            self._run_profile = "局部重绘"
+            self._run_project = pname
+            self._force_clear = None
+            self.stop_event = threading.Event()
+            self.btn_start.setEnabled(False)
+            self.btn_stop.setEnabled(True)
+            self.btn_force_stop.setEnabled(True)
+            self.btn_queue_start.setEnabled(False)
+            self.btn_queue_after.setEnabled(not bool(getattr(self, "queue_running", False)))
+            self.btn_add_project.setEnabled(False)
+            self.btn_add_multi.setEnabled(False)
+            self.btn_add_dual.setEnabled(False)
+            self.btn_add_img2img.setEnabled(False)
+            self.btn_add_local.setEnabled(False)
+            self.btn_del_project.setEnabled(False)
+            self.progress.setRange(0, len(jobs))
+            self.progress.setValue(0)
+            self.lbl_status.setText("生成中 0/%d" % len(jobs))
+            self.append_log("—— 开始：局部重绘（框选 Krea 2） × %d 张 ——" % len(jobs))
+            try:
+                _sc = float(work) / float(max(w, h))
+                _tw = max(64, (max(64, int(round(w * _sc))) // 8) * 8)
+                _th = max(64, (max(64, int(round(h * _sc))) // 8) * 8)
+            except Exception:
+                _tw, _th = w, h
+            self.append_log("原图：%s | 框选：(%d,%d) %d×%d | 框内→%d×%d | denoise %.2f | LoRA %d个" % (
+                source, x, y, w, h, _tw, _th, denoise, len(loras)))
+            self.append_log("Krea 2：%s | %d步 / CFG %.2f | 框外像素保持原样" % (
+                prof.get("name", ""), scfg["steps"], scfg["cfg"]))
+            if prompt:
+                self.append_log("框内提示词：%s" % prompt[:160].replace("\n", " "))
+            self.append_log("出图目录：%s（不新建项目，不进项目队列）" % target_out)
+            self.worker = LocalRedrawWorker(cfg, state, jobs, self.stop_event, comfy_out, target_out)
+            self.worker.sig_log.connect(self.append_log)
+            self.worker.sig_job_seconds.connect(self._on_job_seconds)
+            self.worker.sig_step_eta.connect(self._on_step_eta)
+            self.worker.sig_progress.connect(self.on_progress)
+            self.worker.sig_done.connect(self.on_generated)
+            self._reset_run_eta(len(jobs))
+            self.worker.start()
+            return True
+        except Exception as e:
+            QMessageBox.warning(self, "局部重绘", "启动局部重绘失败：%s" % e)
             return False
 
     def start_dual_run(self):
@@ -6444,6 +7291,7 @@ class MainWindow(QMainWindow):
         self.btn_add_multi.setEnabled(False)
         self.btn_add_dual.setEnabled(False)
         self.btn_add_img2img.setEnabled(False)
+        self.btn_add_local.setEnabled(False)
         self.btn_del_project.setEnabled(False)
         self.progress.setRange(0, len(jobs))
         self.progress.setValue(0)
@@ -6711,6 +7559,7 @@ class MainWindow(QMainWindow):
         self.btn_add_multi.setEnabled(False)
         self.btn_add_dual.setEnabled(False)
         self.btn_add_img2img.setEnabled(False)
+        self.btn_add_local.setEnabled(False)
         self.btn_del_project.setEnabled(False)
         self.progress.setRange(0, len(jobs))
         self.progress.setValue(0)
@@ -6900,6 +7749,7 @@ class MainWindow(QMainWindow):
             self.btn_add_multi.setEnabled(True)
             self.btn_add_dual.setEnabled(True)
             self.btn_add_img2img.setEnabled(True)
+            self.btn_add_local.setEnabled(True)
             self.btn_del_project.setEnabled(True)
             self._run_mode = ""
             if getattr(self, "_queue_after_current", False):
@@ -6963,7 +7813,7 @@ class MainWindow(QMainWindow):
             self.btn_queue_stop.setEnabled(False)
             self.btn_queue_start.setEnabled(False)
             self.append_log("项目队列停止中（当前项目任务中断，完成后恢复按钮）...")
-        if getattr(self, "_run_mode", "") == "img2img":
+        if getattr(self, "_run_mode", "") in ("img2img", "local_redraw"):
             self._force_clear = None
         else:
             self._force_clear = (getattr(self, "_run_profile", ""), getattr(self, "_run_project", ""))
